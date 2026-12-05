@@ -1,14 +1,23 @@
 package ru.ruflow.v2raytun.core
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import ru.ruflow.v2raytun.model.InstalledAppInfo
 import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.RussianApp
 
 object RuBypassEngine {
 
+    private const val PREFS_NAME = "ruflow_bypass_prefs"
+    private const val KEY_CUSTOM_PACKAGES = "custom_bypass_packages_v1"
+    private const val KEY_DISABLED_PACKAGES = "disabled_bypass_packages_v1"
+
+    private const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
+
     private val knownRussianCatalog: Map<String, Pair<String, String>> = mapOf(
+        ANDROID_AUTO_PACKAGE to ("Android Auto" to "Авто и навигация"),
         "ru.rostel" to ("Госуслуги" to "Госуслуги и госструктуры"),
         "ru.mos.app" to ("Моя Москва (mos.ru)" to "Госуслуги и госструктуры"),
         "ru.nalog.lkfl" to ("Налоги ФЛ (ФНС)" to "Госуслуги и госструктуры"),
@@ -92,6 +101,9 @@ object RuBypassEngine {
         if (lower == "ru.ruflow.v2raytun" || lower == "ru.ruflow.v2raytun.debug") {
             return false to null
         }
+        if (lower == ANDROID_AUTO_PACKAGE || lower.startsWith("com.google.android.apps.auto.")) {
+            return true to "Автообход Android Auto"
+        }
         knownRussianCatalog[lower]?.let { (_, cat) ->
             return true to "Встроенная база РФ ($cat)"
         }
@@ -111,9 +123,49 @@ object RuBypassEngine {
         return false to null
     }
 
-    fun scanInstalledRussianApps(context: Context): List<RussianApp> {
-        val pm = context.packageManager
-        val installed = runCatching {
+    private fun getCustomPackages(context: Context): MutableSet<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_CUSTOM_PACKAGES, emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    private fun getDisabledPackages(context: Context): MutableSet<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getStringSet(KEY_DISABLED_PACKAGES, emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    fun addCustomBypassPackage(context: Context, packageName: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val custom = getCustomPackages(context)
+        custom.add(packageName)
+        val disabled = getDisabledPackages(context)
+        disabled.remove(packageName)
+        prefs.edit()
+            .putStringSet(KEY_CUSTOM_PACKAGES, custom)
+            .putStringSet(KEY_DISABLED_PACKAGES, disabled)
+            .apply()
+    }
+
+    fun removeCustomBypassPackage(context: Context, packageName: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val custom = getCustomPackages(context)
+        custom.remove(packageName)
+        val disabled = getDisabledPackages(context)
+        disabled.remove(packageName)
+        prefs.edit()
+            .putStringSet(KEY_CUSTOM_PACKAGES, custom)
+            .putStringSet(KEY_DISABLED_PACKAGES, disabled)
+            .apply()
+    }
+
+    fun setPackageBypassEnabled(context: Context, packageName: String, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val disabled = getDisabledPackages(context)
+        if (enabled) disabled.remove(packageName) else disabled.add(packageName)
+        prefs.edit().putStringSet(KEY_DISABLED_PACKAGES, disabled).apply()
+    }
+
+    private fun queryInstalledApplications(pm: PackageManager): List<ApplicationInfo> {
+        return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
             } else {
@@ -121,48 +173,96 @@ object RuBypassEngine {
                 pm.getInstalledApplications(0)
             }
         }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Scans ONLY actually installed apps on the phone:
+     * - Russian apps (ru.*, known RU catalog, brand signatures)
+     * - Android Auto (com.google.android.projection.gearhead / com.google.android.apps.auto.*)
+     * - User-added custom apps persisted in SharedPreferences
+     * Uninstalled catalog apps are NEVER shown.
+     */
+    fun scanInstalledRussianApps(context: Context): List<RussianApp> {
+        val pm = context.packageManager
+        val installed = queryInstalledApplications(pm)
+        val customPackages = getCustomPackages(context)
+        val disabledPackages = getDisabledPackages(context)
 
         val detected = LinkedHashMap<String, RussianApp>()
 
         for (appInfo in installed) {
             val pkg = appInfo.packageName
-            val (isRu, reason) = isRussianPackage(pkg)
-            if (!isRu) continue
+            if (pkg == context.packageName) continue
+
+            val (isAutoRuOrAuto, autoReason) = isRussianPackage(pkg)
+            val isUserCustom = customPackages.contains(pkg)
+            if (!isAutoRuOrAuto && !isUserCustom) continue
 
             val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
                 .getOrDefault(pkg)
+                .ifBlank { pkg }
             val catalogEntry = knownRussianCatalog[pkg.lowercase()]
-            val category = catalogEntry?.second
-                ?: russianBrandTokens.firstOrNull { pkg.lowercase().contains(it.first) }?.second
-                ?: "Российские приложения"
+            val isAndroidAuto = pkg.equals(ANDROID_AUTO_PACKAGE, ignoreCase = true) ||
+                pkg.lowercase().startsWith("com.google.android.apps.auto.")
+            val category = when {
+                isAndroidAuto -> "Авто и навигация"
+                isUserCustom && !isAutoRuOrAuto -> "Добавлено вручную"
+                catalogEntry != null -> catalogEntry.second
+                else -> russianBrandTokens.firstOrNull { pkg.lowercase().contains(it.first) }?.second
+                    ?: "Российские приложения"
+            }
 
             detected[pkg] = RussianApp(
                 packageName = pkg,
                 appName = catalogEntry?.first ?: label,
                 category = category,
-                reason = reason ?: "Автоопределение РФ",
-                bypassVpn = true,
-                isInstalled = true
+                reason = if (isUserCustom && !isAutoRuOrAuto) {
+                    "Добавлено пользователем"
+                } else {
+                    autoReason ?: "Автоопределение РФ"
+                },
+                bypassVpn = !disabledPackages.contains(pkg),
+                isInstalled = true,
+                isCustom = isUserCustom && !isAutoRuOrAuto
             )
         }
 
-        // Also include core Russian catalog entries marked as pre-configured rules
-        // so bypass activates automatically as soon as user installs them
-        for ((pkg, info) in knownRussianCatalog) {
-            if (!detected.containsKey(pkg)) {
-                detected[pkg] = RussianApp(
+        return detected.values.sortedWith(
+            compareByDescending<RussianApp> { it.isCustom }
+                .thenByDescending { it.packageName == ANDROID_AUTO_PACKAGE }
+                .thenBy { it.appName.lowercase() }
+        )
+    }
+
+    /**
+     * Scans all installed apps on the device so the user can add any app to VPN bypass.
+     */
+    fun scanAllInstalledApps(context: Context): List<InstalledAppInfo> {
+        val pm = context.packageManager
+        val installed = queryInstalledApplications(pm)
+        val result = ArrayList<InstalledAppInfo>(installed.size)
+
+        for (appInfo in installed) {
+            val pkg = appInfo.packageName
+            if (pkg == context.packageName || pkg.startsWith("ru.ruflow.v2raytun")) continue
+            val hasLauncher = pm.getLaunchIntentForPackage(pkg) != null
+            val isFlagSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val isPureSystem = isFlagSystem && !hasLauncher
+            val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
+                .getOrDefault(pkg)
+                .ifBlank { pkg }
+            result.add(
+                InstalledAppInfo(
                     packageName = pkg,
-                    appName = info.first,
-                    category = info.second,
-                    reason = "Преднастроенное правило РФ (активируется при установке)",
-                    bypassVpn = true,
-                    isInstalled = false
+                    appName = label,
+                    isSystemApp = isPureSystem
                 )
-            }
+            )
         }
 
-        return detected.values.sortedWith(
-            compareByDescending<RussianApp> { it.isInstalled }.thenBy { it.appName }
+        return result.sortedWith(
+            compareBy<InstalledAppInfo> { it.isSystemApp }
+                .thenBy { it.appName.lowercase() }
         )
     }
 

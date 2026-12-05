@@ -9,7 +9,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,7 @@ import ru.ruflow.v2raytun.core.SubscriptionParser
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
 import ru.ruflow.v2raytun.model.DiagnosticLogRecord
+import ru.ruflow.v2raytun.model.InstalledAppInfo
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.RussianApp
@@ -58,6 +61,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _russianApps = MutableStateFlow<List<RussianApp>>(emptyList())
     val russianApps: StateFlow<List<RussianApp>> = _russianApps.asStateFlow()
 
+    private val _allInstalledApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    val allInstalledApps: StateFlow<List<InstalledAppInfo>> = _allInstalledApps.asStateFlow()
+
+    private val _isLoadingInstalledApps = MutableStateFlow(false)
+    val isLoadingInstalledApps: StateFlow<Boolean> = _isLoadingInstalledApps.asStateFlow()
+
     private val _domainRules = MutableStateFlow(RuBypassEngine.defaultDomainRules)
     val domainRules: StateFlow<List<RuDomainRule>> = _domainRules.asStateFlow()
 
@@ -67,6 +76,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isPinging = MutableStateFlow(false)
     val isPinging: StateFlow<Boolean> = _isPinging.asStateFlow()
 
+    private val _pingingServerId = MutableStateFlow<String?>(null)
+    val pingingServerId: StateFlow<String?> = _pingingServerId.asStateFlow()
+
     private val _pingSummary = MutableStateFlow<String?>(null)
     val pingSummary: StateFlow<String?> = _pingSummary.asStateFlow()
 
@@ -75,6 +87,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private var pingJob: Job? = null
 
     init {
         DiagnosticLogger.init(application)
@@ -176,18 +190,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val scanned = RuBypassEngine.scanInstalledRussianApps(getApplication())
             _russianApps.value = scanned
-            val installedCount = scanned.count { it.isInstalled }
+            val bypassedCount = scanned.count { it.bypassVpn }
             DiagnosticLogger.info(
                 LogCategory.BYPASS,
-                "Скан приложений РФ: найдено $installedCount установленных, всего правил ${scanned.size}"
+                "Скан установленных приложений (РФ + Android Auto + свои): найдено ${scanned.size}, в обходе VPN: $bypassedCount"
             )
             syncRuntimeConfig()
         }
     }
 
+    fun loadAllInstalledApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingInstalledApps.value = true
+            val all = RuBypassEngine.scanAllInstalledApps(getApplication())
+            _allInstalledApps.value = all
+            _isLoadingInstalledApps.value = false
+        }
+    }
+
+    fun addCustomBypassApp(app: InstalledAppInfo) {
+        viewModelScope.launch(Dispatchers.IO) {
+            RuBypassEngine.addCustomBypassPackage(getApplication(), app.packageName)
+            DiagnosticLogger.info(
+                LogCategory.BYPASS,
+                "Добавлено пользовательское приложение в обход VPN: ${app.appName} (${app.packageName})"
+            )
+            val refreshed = RuBypassEngine.scanInstalledRussianApps(getApplication())
+            _russianApps.value = refreshed
+            syncRuntimeConfig()
+        }
+    }
+
+    fun removeCustomBypassApp(packageName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            RuBypassEngine.removeCustomBypassPackage(getApplication(), packageName)
+            DiagnosticLogger.info(
+                LogCategory.BYPASS,
+                "Удалено пользовательское приложение из обхода VPN: $packageName"
+            )
+            val refreshed = RuBypassEngine.scanInstalledRussianApps(getApplication())
+            _russianApps.value = refreshed
+            syncRuntimeConfig()
+        }
+    }
+
     fun toggleRussianAppBypass(packageName: String) {
+        val current = _russianApps.value.firstOrNull { it.packageName == packageName } ?: return
+        val nextEnabled = !current.bypassVpn
+        RuBypassEngine.setPackageBypassEnabled(getApplication(), packageName, nextEnabled)
         _russianApps.value = _russianApps.value.map {
-            if (it.packageName == packageName) it.copy(bypassVpn = !it.bypassVpn) else it
+            if (it.packageName == packageName) it.copy(bypassVpn = nextEnabled) else it
         }
         syncRuntimeConfig()
     }
@@ -277,38 +329,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnRuntimeState.setCutoffMessage(null)
     }
 
-    fun pingAllServers() {
-        if (_isPinging.value || _servers.value.isEmpty()) return
+    fun cancelPing() {
+        pingJob?.cancel()
+        pingJob = null
+        _isPinging.value = false
+        _pingSummary.value = "Проверка серверов остановлена"
+        DiagnosticLogger.info(LogCategory.PING, "Пинг серверов остановлен пользователем")
+    }
+
+    fun pingSingleServer(server: VpnServer) {
+        val ctx = getApplication<Application>()
+        if (!ServerPinger.hasActiveInternet(ctx)) {
+            _pingSummary.value = "Нет подключения к интернету — проверка невозможна"
+            return
+        }
         viewModelScope.launch {
-            _isPinging.value = true
-            _pingSummary.value = "Проверяю пинг ${_servers.value.size} серверов..."
-            DiagnosticLogger.info(LogCategory.PING, "Старт параллельного TCP-пинга ${_servers.value.size} серверов")
-            val tested = ServerPinger.pingAllServers(
-                servers = _servers.value,
-                timeoutMs = _watchdogSettings.value.timeoutMs,
-                maxConcurrency = 24
-            ).sortedWith(
-                compareBy<VpnServer> { it.status == ServerStatus.FAILED }
-                    .thenBy { it.latencyMs ?: Int.MAX_VALUE }
-            )
-            _servers.value = tested
-            VpnRuntimeState.serverPool = tested
-            SubscriptionParser.saveServers(getApplication(), tested)
-
-            val healthy = tested.filter { it.status == ServerStatus.HEALTHY }
-            val best = healthy.firstOrNull()?.latencyMs
-            val summary = if (healthy.isNotEmpty()) {
-                "Рабочих: ${healthy.size} из ${tested.size} · лучший ${best ?: "—"} мс"
+            _pingingServerId.value = server.id
+            val (tested, errMsg) = ServerPinger.pingSingleServerReal(ctx, server)
+            val updated = _servers.value.map { if (it.id == tested.id) tested else it }
+            _servers.value = updated
+            VpnRuntimeState.serverPool = updated
+            SubscriptionParser.saveServers(ctx, updated)
+            if (VpnRuntimeState.activeServer.value?.id == tested.id) {
+                VpnRuntimeState.setActiveServer(tested)
+            }
+            val msg = if (tested.status == ServerStatus.HEALTHY) {
+                "«${tested.name}» работает · ${tested.latencyMs} мс (через Xray)"
             } else {
-                "Проверено ${tested.size} · рабочие серверы не найдены"
+                "«${tested.name}» не отвечает (${errMsg ?: "сбой"})"
             }
-            _pingSummary.value = summary
-            DiagnosticLogger.info(LogCategory.PING, summary)
+            _pingSummary.value = msg
+            DiagnosticLogger.info(LogCategory.PING, msg)
+            _pingingServerId.value = null
+        }
+    }
 
-            if (VpnRuntimeState.activeServer.value == null && healthy.isNotEmpty()) {
-                VpnRuntimeState.setActiveServer(healthy.first())
+    fun pingAllServers() {
+        if (_isPinging.value) {
+            cancelPing()
+            return
+        }
+        if (_servers.value.isEmpty()) return
+
+        val ctx = getApplication<Application>()
+        if (!ServerPinger.hasActiveInternet(ctx)) {
+            val offlineMsg = "Нет подключения к интернету — реальный Xray-пинг отменён"
+            _pingSummary.value = offlineMsg
+            DiagnosticLogger.warn(LogCategory.PING, offlineMsg)
+            return
+        }
+
+        pingJob = viewModelScope.launch {
+            _isPinging.value = true
+            val snapshot = _servers.value
+            _pingSummary.value = "Реальный Xray-пинг 0 из ${snapshot.size}..."
+            DiagnosticLogger.info(
+                LogCategory.PING,
+                "Старт реального Xray-пинга (measureOutboundDelay) для ${snapshot.size} серверов"
+            )
+            try {
+                val tested = ServerPinger.pingAllServersReal(
+                    context = ctx,
+                    servers = snapshot,
+                    maxConcurrency = 8,
+                    onProgress = { checked, total, healthy ->
+                        _pingSummary.value = "Проверено $checked из $total · рабочих: $healthy"
+                    }
+                ).sortedWith(
+                    compareBy<VpnServer> { it.status == ServerStatus.FAILED }
+                        .thenBy { it.latencyMs ?: Int.MAX_VALUE }
+                )
+                _servers.value = tested
+                VpnRuntimeState.serverPool = tested
+                SubscriptionParser.saveServers(ctx, tested)
+
+                val healthy = tested.filter { it.status == ServerStatus.HEALTHY }
+                val best = healthy.firstOrNull()?.latencyMs
+                val summary = if (healthy.isNotEmpty()) {
+                    "Рабочих: ${healthy.size} из ${tested.size} · лучший ${best ?: "—"} мс (реальный Xray)"
+                } else {
+                    "Проверено ${tested.size} · рабочие серверы не найдены"
+                }
+                _pingSummary.value = summary
+                DiagnosticLogger.info(LogCategory.PING, summary)
+
+                val activeId = VpnRuntimeState.activeServer.value?.id
+                if (activeId != null) {
+                    tested.firstOrNull { it.id == activeId }?.let { VpnRuntimeState.setActiveServer(it) }
+                } else if (healthy.isNotEmpty()) {
+                    VpnRuntimeState.setActiveServer(healthy.first())
+                }
+            } catch (_: CancellationException) {
+                // Handled by cancelPing()
+            } finally {
+                _isPinging.value = false
+                pingJob = null
             }
-            _isPinging.value = false
         }
     }
 

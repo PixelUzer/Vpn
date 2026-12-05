@@ -274,6 +274,35 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(themeContent, /dynamicDarkColorScheme/);
   assert.match(themeContent, /0xFF000000/);
 
+  const xrayConfigPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/XrayConfigBuilder.kt');
+  const pingerPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/ServerPinger.kt');
+  const bypassPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/RuBypassEngine.kt');
+  const viewModelPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/ui/MainViewModel.kt');
+
+  const xrayConfigContent = fs.readFileSync(xrayConfigPath, 'utf8');
+  assert.match(xrayConfigContent, /put\("protocol", "tun"\)/);
+  assert.match(xrayConfigContent, /put\("tag", "dns-out"\)/);
+  assert.match(xrayConfigContent, /buildDelayTestConfigJson/);
+  assert.match(xrayConfigContent, /extractUserInfoAndQuery/);
+  assert.doesNotMatch(xrayConfigContent, /java\.net\.URI/);
+
+  const pingerContent = fs.readFileSync(pingerPath, 'utf8');
+  assert.match(pingerContent, /measureOutboundDelay/);
+  assert.match(pingerContent, /hasActiveInternet/);
+  assert.match(pingerContent, /pingAllServersReal/);
+
+  const bypassContent = fs.readFileSync(bypassPath, 'utf8');
+  assert.match(bypassContent, /com\.google\.android\.projection\.gearhead/);
+  assert.match(bypassContent, /scanAllInstalledApps/);
+  assert.doesNotMatch(bypassContent, /isInstalled = false/);
+
+  const viewModelContent = fs.readFileSync(viewModelPath, 'utf8');
+  assert.match(viewModelContent, /pingAllServersReal/);
+  assert.match(viewModelContent, /addCustomBypassApp/);
+
+  const mainScreenContent = fs.readFileSync(mainScreenPath, 'utf8');
+  assert.match(mainScreenContent, /AddCustomAppDialog/);
+
   const workflowContent = fs.readFileSync(workflowPath, 'utf8');
   assert.match(workflowContent, /platforms;android-36/);
   assert.match(workflowContent, /AndroidLibXrayLite\/releases\/latest\/download\/libv2ray\.aar/);

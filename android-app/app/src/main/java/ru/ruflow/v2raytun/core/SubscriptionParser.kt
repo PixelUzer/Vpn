@@ -11,7 +11,6 @@ import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import java.net.HttpURLConnection
-import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
 import java.util.UUID
@@ -155,8 +154,7 @@ object SubscriptionParser {
                 val decoded = decodeBase64Safe(body) ?: return null
                 decoded.substringAfter("@")
             }
-            val host = hostPort.substringBefore(":").trim('[', ']')
-            val port = hostPort.substringAfter(":", "8388").toIntOrNull() ?: 8388
+            val (host, port) = splitHostPort(hostPort, 8388)
             if (host.isEmpty()) return null
             VpnServer(
                 id = UUID.randomUUID().toString(),
@@ -178,10 +176,16 @@ object SubscriptionParser {
         seq: Int
     ): VpnServer? {
         return runCatching {
-            val uri = URI(uriStr)
-            val host = uri.host ?: return null
-            val port = if (uri.port > 0) uri.port else defaultPort
-            val fragment = uri.rawFragment?.let { decodeUrlComponent(it) }.orEmpty().trim()
+            val rawFragment = if (uriStr.contains("#")) uriStr.substringAfter("#") else ""
+            val fragment = decodeUrlComponent(rawFragment).trim()
+            val withoutFragment = uriStr.substringBefore("#").trim()
+            val afterScheme = withoutFragment.substringAfter("://", "")
+            if (afterScheme.isEmpty()) return null
+            val authorityAndPath = afterScheme.substringBefore("?")
+            val authority = authorityAndPath.substringBefore("/")
+            val hostPort = if (authority.contains("@")) authority.substringAfterLast("@") else authority
+            val (host, port) = splitHostPort(hostPort, defaultPort)
+            if (host.isEmpty()) return null
             VpnServer(
                 id = UUID.randomUUID().toString(),
                 name = fragment.ifEmpty { "${protocol.label} #$seq ($host)" },
@@ -192,6 +196,27 @@ object SubscriptionParser {
                 subscriptionName = subName
             )
         }.getOrNull()
+    }
+
+    private fun splitHostPort(hostPort: String, defaultPort: Int): Pair<String, Int> {
+        val trimmed = hostPort.trim()
+        if (trimmed.startsWith("[")) {
+            val closing = trimmed.indexOf(']')
+            if (closing > 1) {
+                val host = trimmed.substring(1, closing)
+                val portStr = trimmed.substring(closing + 1).removePrefix(":")
+                val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+                return host to port
+            }
+        }
+        val colonIdx = trimmed.lastIndexOf(':')
+        return if (colonIdx > 0) {
+            val host = trimmed.substring(0, colonIdx).trim()
+            val port = trimmed.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+            host to port
+        } else {
+            trimmed to defaultPort
+        }
     }
 
     private fun decodeUrlComponent(value: String): String {

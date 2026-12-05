@@ -93,7 +93,15 @@ data class RussianApp(
     val category: String,
     val reason: String,
     val bypassVpn: Boolean = true,
-    val isInstalled: Boolean = true
+    val isInstalled: Boolean = true,
+    val isCustom: Boolean = false
+)
+
+@Immutable
+data class InstalledAppInfo(
+    val packageName: String,
+    val appName: String,
+    val isSystemApp: Boolean
 )
 
 @Immutable

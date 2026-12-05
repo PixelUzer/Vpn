@@ -26,9 +26,12 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
 
+    private var vpnConsentInFlight = false
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        vpnConsentInFlight = false
         if (result.resultCode == Activity.RESULT_OK) {
             DiagnosticLogger.info(LogCategory.VPN, "Разрешение VpnService получено пользователем")
             viewModel.startVpnService()
@@ -66,6 +69,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchVpnWithConsent() {
+        if (vpnConsentInFlight) return
         val prepareIntent = runCatching { VpnService.prepare(this) }
             .onFailure { err ->
                 DiagnosticLogger.error(LogCategory.VPN, "Ошибка VpnService.prepare(): ${err.message}", err)
@@ -73,6 +77,7 @@ class MainActivity : ComponentActivity() {
             .getOrNull()
 
         if (prepareIntent != null) {
+            vpnConsentInFlight = true
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             viewModel.startVpnService()

@@ -1,24 +1,46 @@
 package ru.ruflow.v2raytun.core
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
-import java.net.URI
+import java.net.URLDecoder
 
 object XrayConfigBuilder {
 
+    private val ipv4Regex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+
+    /**
+     * Builds the full Xray-core v26 JSON config for live Android VpnService tunneling.
+     * Includes native `tun` inbound (`xray.tun.fd`), DNS hijack on port 53, split RU DNS,
+     * and full Russian domain/GeoSite/GeoIP direct bypass rules.
+     */
     fun buildConfigJson(server: VpnServer, rules: List<RuDomainRule>): String {
         val root = JSONObject()
+        val hostIsIp = isIpAddress(server.host)
 
         root.put("log", JSONObject().put("loglevel", "warning"))
 
-        // DNS with Russian direct resolver for .ru/.рф/gosuslugi/mos.ru/avito
+        // Split DNS:
+        // - Russian domains -> 77.88.8.8 (routed direct)
+        // - VPN server hostname (if domain) -> localhost (system DNS direct)
+        // - All foreign domains -> 1.1.1.1 (routed through proxy via dns-in tag)
         val dnsServers = JSONArray().apply {
+            if (!hostIsIp && server.host.isNotBlank()) {
+                put(
+                    JSONObject().apply {
+                        put("address", "localhost")
+                        put("domains", JSONArray().put("full:${server.host}"))
+                        put("skipFallback", true)
+                    }
+                )
+            }
             put(
                 JSONObject().apply {
                     put("address", "77.88.8.8")
+                    put("port", 53)
                     put("domains", JSONArray().apply {
                         put("regexp:.*\\.ru$")
                         put("regexp:.*\\.xn--p1ai$")
@@ -30,14 +52,52 @@ object XrayConfigBuilder {
                         put("domain:avito.ru")
                         put("domain:vk.com")
                     })
+                    put("skipFallback", true)
                 }
             )
-            put("1.1.1.1")
+            put(
+                JSONObject().apply {
+                    put("address", "1.1.1.1")
+                    put("port", 53)
+                }
+            )
         }
-        root.put("dns", JSONObject().put("servers", dnsServers))
+        root.put(
+            "dns",
+            JSONObject().apply {
+                put("tag", "dns-in")
+                put("servers", dnsServers)
+                put("queryStrategy", "UseIPv4")
+            }
+        )
 
-        // Local SOCKS + HTTP inbounds for Android VpnService / tun2socks
+        // CRITICAL for AndroidLibXrayLite Lib v40 (Xray-core v26):
+        // StartLoop(config, tunFd) sets env `xray.tun.fd = tunFd`.
+        // Xray ONLY reads packets from Android VpnService TUN when `"protocol": "tun"` inbound is declared!
         val inbounds = JSONArray().apply {
+            put(
+                JSONObject().apply {
+                    put("tag", "tun-in")
+                    put("port", 0)
+                    put("protocol", "tun")
+                    put(
+                        "settings",
+                        JSONObject().apply {
+                            put("name", "xray0")
+                            put("MTU", 1500)
+                            put("userLevel", 8)
+                        }
+                    )
+                    put(
+                        "sniffing",
+                        JSONObject().apply {
+                            put("enabled", true)
+                            put("destOverride", JSONArray().put("http").put("tls").put("quic"))
+                            put("routeOnly", false)
+                        }
+                    )
+                }
+            )
             put(
                 JSONObject().apply {
                     put("tag", "socks-in")
@@ -50,6 +110,7 @@ object XrayConfigBuilder {
                         JSONObject().apply {
                             put("enabled", true)
                             put("destOverride", JSONArray().put("http").put("tls").put("quic"))
+                            put("routeOnly", false)
                         }
                     )
                 }
@@ -57,15 +118,26 @@ object XrayConfigBuilder {
         }
         root.put("inbounds", inbounds)
 
-        // Outbounds: active VPN proxy + direct (RU bypass) + block
+        // Outbounds: proxy FIRST (default route), then direct, block, and dns-out
         val outbounds = JSONArray().apply {
             put(buildProxyOutbound(server))
-            put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
+            put(
+                JSONObject().apply {
+                    put("tag", "direct")
+                    put("protocol", "freedom")
+                    put("settings", JSONObject().put("domainStrategy", "UseIP"))
+                }
+            )
             put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
+            put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
         }
         root.put("outbounds", outbounds)
 
-        // Routing: automatic bypass for all Russian sites & GeoIP RU
+        // Routing rules:
+        // 1. Intercept DNS (port 53) from tun-in -> dns-out
+        // 2. Route remote DNS 1.1.1.1 / 8.8.8.8 through proxy (never blocked by ISP)
+        // 3. Route Russian DNS 77.88.8.8 direct
+        // 4. Route Russian domains / geosite:category-ru / geoip:ru / geoip:private direct
         val directDomains = LinkedHashSet<String>()
         val directIps = LinkedHashSet<String>().apply { add("geoip:private") }
 
@@ -88,6 +160,33 @@ object XrayConfigBuilder {
         }
 
         val routingRules = JSONArray().apply {
+            // Hijack DNS traffic coming from Android TUN -> Xray internal DNS engine
+            put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("inboundTag", JSONArray().put("tun-in"))
+                    put("port", "53")
+                    put("outboundTag", "dns-out")
+                }
+            )
+            // Send Xray's own DNS lookups for 1.1.1.1 / 8.8.8.8 through VPN proxy
+            put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("inboundTag", JSONArray().put("dns-in"))
+                    put("ip", JSONArray().put("1.1.1.1").put("8.8.8.8"))
+                    put("outboundTag", "proxy")
+                }
+            )
+            // Send Russian DNS lookups directly
+            put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("inboundTag", JSONArray().put("dns-in"))
+                    put("ip", JSONArray().put("77.88.8.8").put("77.88.8.1"))
+                    put("outboundTag", "direct")
+                }
+            )
             if (directDomains.isNotEmpty()) {
                 put(
                     JSONObject().apply {
@@ -120,111 +219,338 @@ object XrayConfigBuilder {
         return root.toString(2)
     }
 
+    /**
+     * Lightweight outbound-only Xray JSON for `Libv2ray.measureOutboundDelay(config, url)`.
+     * Must NOT include `tun` inbound or conflicting ports so multiple probes can run concurrently.
+     */
+    fun buildDelayTestConfigJson(server: VpnServer): String? {
+        if (server.protocol == VpnProtocol.HYSTERIA2 || server.protocol == VpnProtocol.AMNEZIA_WG) {
+            return null
+        }
+        val proxyOutbound = runCatching { buildProxyOutbound(server) }.getOrNull() ?: return null
+        return JSONObject().apply {
+            put("log", JSONObject().put("loglevel", "none"))
+            put(
+                "outbounds",
+                JSONArray().apply {
+                    put(proxyOutbound)
+                    put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
+                }
+            )
+        }.toString()
+    }
+
     private fun buildProxyOutbound(server: VpnServer): JSONObject {
-        val uri = runCatching { URI(server.rawUri) }.getOrNull()
-        val userInfo = uri?.userInfo.orEmpty()
-        val query = parseQueryParams(uri?.rawQuery.orEmpty())
-
         return when (server.protocol) {
-            VpnProtocol.VLESS -> JSONObject().apply {
-                put("tag", "proxy")
-                put("protocol", "vless")
-                put(
-                    "settings",
-                    JSONObject().put(
-                        "vnext",
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put("address", server.host)
-                                put("port", server.port)
-                                put(
-                                    "users",
-                                    JSONArray().put(
-                                        JSONObject().apply {
-                                            put("id", userInfo.ifEmpty { "00000000-0000-0000-0000-000000000000" })
-                                            put("encryption", query["encryption"] ?: "none")
-                                            query["flow"]?.let { put("flow", it) }
-                                        }
-                                    )
-                                )
-                            }
-                        )
-                    )
-                )
-                put("streamSettings", buildStreamSettings(query))
-            }
-
-            VpnProtocol.TROJAN -> JSONObject().apply {
-                put("tag", "proxy")
-                put("protocol", "trojan")
-                put(
-                    "settings",
-                    JSONObject().put(
-                        "servers",
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put("address", server.host)
-                                put("port", server.port)
-                                put("password", userInfo)
-                            }
-                        )
-                    )
-                )
-                put("streamSettings", buildStreamSettings(query))
-            }
-
-            else -> JSONObject().apply {
-                put("tag", "proxy")
-                put("protocol", server.protocol.label.lowercase())
-                put(
-                    "settings",
-                    JSONObject().apply {
-                        put("address", server.host)
-                        put("port", server.port)
-                        put("rawUri", server.rawUri)
-                    }
-                )
-            }
+            VpnProtocol.VLESS -> buildVlessOutbound(server)
+            VpnProtocol.VMESS -> buildVmessOutbound(server)
+            VpnProtocol.TROJAN -> buildTrojanOutbound(server)
+            VpnProtocol.SHADOWSOCKS -> buildShadowsocksOutbound(server)
+            else -> buildVlessOutbound(server)
         }
     }
 
-    private fun buildStreamSettings(query: Map<String, String>): JSONObject {
-        val network = query["type"] ?: "tcp"
-        val security = query["security"] ?: "tls"
+    private fun buildVlessOutbound(server: VpnServer): JSONObject {
+        val (userId, query) = extractUserInfoAndQuery(server.rawUri)
+
+        val userObj = JSONObject().apply {
+            put("id", userId.ifEmpty { "00000000-0000-0000-0000-000000000000" })
+            put("encryption", query["encryption"]?.ifBlank { "none" } ?: "none")
+            val flow = query["flow"]?.trim().orEmpty()
+            if (flow.isNotEmpty()) put("flow", flow)
+            put("level", 8)
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "vless")
+            put(
+                "settings",
+                JSONObject().put(
+                    "vnext",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", server.host)
+                            put("port", server.port)
+                            put("users", JSONArray().put(userObj))
+                        }
+                    )
+                )
+            )
+            put("streamSettings", buildStreamSettings(query, server.host))
+        }
+    }
+
+    private fun buildVmessOutbound(server: VpnServer): JSONObject {
+        val b64 = server.rawUri.substringAfter("://").trim()
+        val decoded = decodeBase64Safe(b64) ?: "{}"
+        val obj = runCatching { JSONObject(decoded) }.getOrDefault(JSONObject())
+
+        val query = HashMap<String, String>()
+        query["type"] = obj.optString("net", "tcp").ifBlank { "tcp" }
+        query["security"] = obj.optString("tls", "none").ifBlank { "none" }
+        query["sni"] = obj.optString("sni", obj.optString("host", ""))
+        query["host"] = obj.optString("host", "")
+        query["path"] = obj.optString("path", "")
+        query["headerType"] = obj.optString("type", "none")
+        query["fp"] = obj.optString("fp", "")
+        query["alpn"] = obj.optString("alpn", "")
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "vmess")
+            put(
+                "settings",
+                JSONObject().put(
+                    "vnext",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", obj.optString("add", server.host).ifBlank { server.host })
+                            put("port", obj.optInt("port", server.port))
+                            put(
+                                "users",
+                                JSONArray().put(
+                                    JSONObject().apply {
+                                        put("id", obj.optString("id", ""))
+                                        put("alterId", obj.optInt("aid", 0))
+                                        put("security", obj.optString("scy", "auto").ifBlank { "auto" })
+                                        put("level", 8)
+                                    }
+                                )
+                            )
+                        }
+                    )
+                )
+            )
+            put("streamSettings", buildStreamSettings(query, server.host))
+        }
+    }
+
+    private fun buildTrojanOutbound(server: VpnServer): JSONObject {
+        val (password, query) = extractUserInfoAndQuery(server.rawUri)
+        if (!query.containsKey("security")) {
+            query["security"] = "tls"
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "trojan")
+            put(
+                "settings",
+                JSONObject().put(
+                    "servers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", server.host)
+                            put("port", server.port)
+                            put("password", password)
+                            put("level", 8)
+                        }
+                    )
+                )
+            )
+            put("streamSettings", buildStreamSettings(query, server.host))
+        }
+    }
+
+    private fun buildShadowsocksOutbound(server: VpnServer): JSONObject {
+        val body = server.rawUri.substringAfter("://").substringBefore("#").substringBefore("?")
+        val userPart = if (body.contains("@")) {
+            val rawUser = body.substringBefore("@")
+            if (rawUser.contains(":")) decodeUrlParam(rawUser)
+            else decodeBase64Safe(rawUser) ?: rawUser
+        } else {
+            val decoded = decodeBase64Safe(body).orEmpty()
+            decoded.substringBefore("@")
+        }
+
+        val method = userPart.substringBefore(":").ifBlank { "aes-256-gcm" }
+        val password = userPart.substringAfter(":", "")
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "shadowsocks")
+            put(
+                "settings",
+                JSONObject().put(
+                    "servers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", server.host)
+                            put("port", server.port)
+                            put("method", method)
+                            put("password", password)
+                            put("level", 8)
+                        }
+                    )
+                )
+            )
+        }
+    }
+
+    private fun buildStreamSettings(query: Map<String, String>, fallbackHost: String): JSONObject {
+        val rawNetwork = query["type"]?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+        val network = if (rawNetwork == "raw") "tcp" else rawNetwork
+        val security = query["security"]?.lowercase()?.ifBlank { "none" } ?: "none"
+
         return JSONObject().apply {
             put("network", network)
             put("security", security)
-            if (security == "reality") {
-                put(
-                    "realitySettings",
-                    JSONObject().apply {
-                        put("serverName", query["sni"] ?: "")
-                        put("fingerprint", query["fp"] ?: "chrome")
-                        put("publicKey", query["pbk"] ?: "")
-                        put("shortId", query["sid"] ?: "")
+
+            when (security) {
+                "reality" -> {
+                    put(
+                        "realitySettings",
+                        JSONObject().apply {
+                            put("serverName", query["sni"]?.ifBlank { fallbackHost } ?: fallbackHost)
+                            put("fingerprint", query["fp"]?.ifBlank { "chrome" } ?: "chrome")
+                            put("publicKey", query["pbk"] ?: "")
+                            put("shortId", query["sid"] ?: "")
+                            put("spiderX", query["spx"]?.ifBlank { "/" } ?: "/")
+                            put("show", false)
+                        }
+                    )
+                }
+                "tls" -> {
+                    put(
+                        "tlsSettings",
+                        JSONObject().apply {
+                            val sni = query["sni"]?.ifBlank { query["host"] }?.ifBlank { fallbackHost } ?: fallbackHost
+                            if (sni.isNotBlank()) put("serverName", sni)
+                            put("fingerprint", query["fp"]?.ifBlank { "chrome" } ?: "chrome")
+                            val allowInsecure = query["allowInsecure"] == "1" ||
+                                query["allowInsecure"]?.equals("true", ignoreCase = true) == true ||
+                                query["insecure"] == "1"
+                            put("allowInsecure", allowInsecure)
+                            val alpnRaw = query["alpn"].orEmpty()
+                            if (alpnRaw.isNotBlank()) {
+                                put("alpn", JSONArray(alpnRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }))
+                            }
+                        }
+                    )
+                }
+            }
+
+            when (network) {
+                "ws" -> {
+                    val host = query["host"].orEmpty()
+                    val path = query["path"]?.ifBlank { "/" } ?: "/"
+                    put(
+                        "wsSettings",
+                        JSONObject().apply {
+                            put("path", path)
+                            if (host.isNotBlank()) {
+                                put("host", host)
+                                put("headers", JSONObject().put("Host", host))
+                            }
+                        }
+                    )
+                }
+                "grpc" -> {
+                    val serviceName = query["serviceName"]?.ifBlank { query["path"] }.orEmpty()
+                    val mode = query["mode"]?.ifBlank { "gun" } ?: "gun"
+                    put(
+                        "grpcSettings",
+                        JSONObject().apply {
+                            put("serviceName", serviceName)
+                            put("multiMode", mode == "multi")
+                            query["authority"]?.takeIf { it.isNotBlank() }?.let { put("authority", it) }
+                        }
+                    )
+                }
+                "httpupgrade" -> {
+                    val host = query["host"].orEmpty()
+                    val path = query["path"]?.ifBlank { "/" } ?: "/"
+                    put(
+                        "httpupgradeSettings",
+                        JSONObject().apply {
+                            put("path", path)
+                            if (host.isNotBlank()) put("host", host)
+                        }
+                    )
+                }
+                "xhttp", "splithttp" -> {
+                    val host = query["host"].orEmpty()
+                    val path = query["path"]?.ifBlank { "/" } ?: "/"
+                    val mode = query["mode"]?.ifBlank { "auto" } ?: "auto"
+                    put(
+                        "xhttpSettings",
+                        JSONObject().apply {
+                            put("path", path)
+                            put("mode", mode)
+                            if (host.isNotBlank()) put("host", host)
+                        }
+                    )
+                }
+                "tcp" -> {
+                    val headerType = query["headerType"]?.lowercase().orEmpty()
+                    if (headerType == "http") {
+                        val host = query["host"].orEmpty()
+                        val path = query["path"]?.ifBlank { "/" } ?: "/"
+                        put(
+                            "tcpSettings",
+                            JSONObject().put(
+                                "header",
+                                JSONObject().apply {
+                                    put("type", "http")
+                                    put(
+                                        "request",
+                                        JSONObject().apply {
+                                            put("path", JSONArray().put(path))
+                                            if (host.isNotBlank()) {
+                                                put("headers", JSONObject().put("Host", JSONArray().put(host)))
+                                            }
+                                        }
+                                    )
+                                }
+                            )
+                        )
                     }
-                )
-            } else if (security == "tls") {
-                put(
-                    "tlsSettings",
-                    JSONObject().apply {
-                        query["sni"]?.let { put("serverName", it) }
-                        put("fingerprint", query["fp"] ?: "chrome")
-                    }
-                )
+                }
             }
         }
     }
 
-    private fun parseQueryParams(rawQuery: String): Map<String, String> {
-        if (rawQuery.isBlank()) return emptyMap()
+    private fun extractUserInfoAndQuery(rawUri: String): Pair<String, MutableMap<String, String>> {
+        val withoutFragment = rawUri.substringBefore("#").trim()
+        val afterScheme = withoutFragment.substringAfter("://", "")
+        val rawQuery = afterScheme.substringAfter("?", "")
+        val authority = afterScheme.substringBefore("?").substringBefore("/")
+        val rawUserInfo = if (authority.contains("@")) authority.substringBeforeLast("@") else ""
+        return decodeUrlParam(rawUserInfo) to parseQueryParams(rawQuery)
+    }
+
+    private fun parseQueryParams(rawQuery: String): MutableMap<String, String> {
         val map = HashMap<String, String>()
+        if (rawQuery.isBlank()) return map
         for (pair in rawQuery.split("&")) {
             val idx = pair.indexOf('=')
             if (idx > 0) {
-                map[pair.substring(0, idx)] = pair.substring(idx + 1)
+                val k = decodeUrlParam(pair.substring(0, idx))
+                val v = decodeUrlParam(pair.substring(idx + 1))
+                map[k] = v
             }
         }
         return map
+    }
+
+    private fun decodeUrlParam(value: String): String {
+        if (value.isEmpty()) return ""
+        return runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+    }
+
+    private fun decodeBase64Safe(input: String): String? {
+        return runCatching {
+            val normalized = input.replace("\\s".toRegex(), "")
+                .replace('-', '+')
+                .replace('_', '/')
+            val padded = normalized + "=".repeat((4 - normalized.length % 4) % 4)
+            String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    private fun isIpAddress(host: String): Boolean {
+        val trimmed = host.trim()
+        return ipv4Regex.matches(trimmed) || trimmed.contains(":")
     }
 }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
@@ -85,6 +87,7 @@ import ru.ruflow.v2raytun.core.RuBypassEngine
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
 import ru.ruflow.v2raytun.model.DiagnosticLogRecord
+import ru.ruflow.v2raytun.model.InstalledAppInfo
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.LogSeverity
 import ru.ruflow.v2raytun.model.RuDomainRule
@@ -106,6 +109,7 @@ fun MainAppScreen(
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
+    var showAddCustomAppDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -116,11 +120,14 @@ fun MainAppScreen(
     val cutoffMessage by viewModel.cutoffMessage.collectAsState()
     val servers by viewModel.servers.collectAsState()
     val russianApps by viewModel.russianApps.collectAsState()
+    val allInstalledApps by viewModel.allInstalledApps.collectAsState()
+    val isLoadingInstalledApps by viewModel.isLoadingInstalledApps.collectAsState()
     val domainRules by viewModel.domainRules.collectAsState()
     val watchdogSettings by viewModel.watchdogSettings.collectAsState()
     val diagnosticRecords by viewModel.diagnosticRecords.collectAsState()
     val selfCheck by viewModel.selfCheck.collectAsState()
     val isPinging by viewModel.isPinging.collectAsState()
+    val pingingServerId by viewModel.pingingServerId.collectAsState()
     val pingSummary by viewModel.pingSummary.collectAsState()
     val themeMode by viewModel.themeMode.collectAsState()
     val dynamicColor by viewModel.dynamicColor.collectAsState()
@@ -241,6 +248,7 @@ fun MainAppScreen(
                     cutoffMessage = cutoffMessage,
                     servers = servers,
                     isPinging = isPinging,
+                    pingingServerId = pingingServerId,
                     pingSummary = pingSummary,
                     onToggleVpn = {
                         if (connectionState == ConnectionState.CONNECTED ||
@@ -253,6 +261,7 @@ fun MainAppScreen(
                         }
                     },
                     onPingAll = { viewModel.pingAllServers() },
+                    onPingSingleServer = { viewModel.pingSingleServer(it) },
                     onSelectServer = { viewModel.selectServer(it) },
                     onDeleteServer = { viewModel.deleteServer(it) },
                     onOpenImport = { showAddDialog = true },
@@ -262,7 +271,12 @@ fun MainAppScreen(
                 1 -> RussianAppsTab(
                     apps = russianApps,
                     onToggleBypass = { viewModel.toggleRussianAppBypass(it) },
-                    onRescan = { viewModel.rescanRussianApps() }
+                    onRemoveCustomApp = { viewModel.removeCustomBypassApp(it) },
+                    onRescan = { viewModel.rescanRussianApps() },
+                    onOpenAddCustomApp = {
+                        viewModel.loadAllInstalledApps()
+                        showAddCustomAppDialog = true
+                    }
                 )
 
                 2 -> RussianSitesTab(
@@ -313,6 +327,22 @@ fun MainAppScreen(
             }
         )
     }
+
+    if (showAddCustomAppDialog) {
+        val existingPackages = remember(russianApps) { russianApps.map { it.packageName }.toSet() }
+        AddCustomAppDialog(
+            installedApps = allInstalledApps,
+            isLoading = isLoadingInstalledApps,
+            alreadyAddedPackages = existingPackages,
+            onAddApp = { app ->
+                viewModel.addCustomBypassApp(app)
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar("«${app.appName}» добавлено в обход VPN")
+                }
+            },
+            onDismiss = { showAddCustomAppDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -322,9 +352,11 @@ private fun HomeServersTab(
     cutoffMessage: String?,
     servers: List<VpnServer>,
     isPinging: Boolean,
+    pingingServerId: String?,
     pingSummary: String?,
     onToggleVpn: () -> Unit,
     onPingAll: () -> Unit,
+    onPingSingleServer: (VpnServer) -> Unit,
     onSelectServer: (VpnServer) -> Unit,
     onDeleteServer: (String) -> Unit,
     onOpenImport: () -> Unit,
@@ -511,24 +543,27 @@ private fun HomeServersTab(
                     )
                     FilledTonalButton(
                         onClick = onPingAll,
-                        enabled = !isPinging && servers.isNotEmpty(),
+                        enabled = servers.isNotEmpty(),
                         shape = RoundedCornerShape(14.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp)
                     ) {
                         if (isPinging) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Остановить пинг",
+                                modifier = Modifier.size(18.dp)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Стоп", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.Speed,
-                                contentDescription = "Пинг серверов",
+                                contentDescription = "Реальный Xray-пинг серверов",
                                 modifier = Modifier.size(18.dp)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Пинг", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Пинг", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 if (pingSummary != null) {
@@ -583,7 +618,9 @@ private fun HomeServersTab(
                 V2RayNgServerCard(
                     server = server,
                     isSelected = activeServer?.id == server.id,
+                    isTesting = pingingServerId == server.id,
                     onClick = { onSelectServer(server) },
+                    onPingSingle = { onPingSingleServer(server) },
                     onDelete = { onDeleteServer(server.id) }
                 )
             }
@@ -595,7 +632,9 @@ private fun HomeServersTab(
 private fun V2RayNgServerCard(
     server: VpnServer,
     isSelected: Boolean,
+    isTesting: Boolean,
     onClick: () -> Unit,
+    onPingSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
     // Classic v2rayNG profile card with crisp Material 3 surface + left selection accent bar
@@ -662,20 +701,36 @@ private fun V2RayNgServerCard(
                     server.latencyMs != null -> AmberWarning
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
-                Text(
-                    text = latencyLabel,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    color = latencyColor
-                )
+                if (isTesting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text(
+                        text = latencyLabel,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = latencyColor
+                    )
+                }
 
                 if (isSelected) {
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Icon(
                         imageVector = Icons.Rounded.Check,
                         contentDescription = "Активный сервер",
                         tint = EmeraldConnected,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                IconButton(onClick = onPingSingle, enabled = !isTesting, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Speed,
+                        contentDescription = "Проверить сервер через Xray",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -697,10 +752,11 @@ private fun V2RayNgServerCard(
 private fun RussianAppsTab(
     apps: List<RussianApp>,
     onToggleBypass: (String) -> Unit,
-    onRescan: () -> Unit
+    onRemoveCustomApp: (String) -> Unit,
+    onRescan: () -> Unit,
+    onOpenAddCustomApp: () -> Unit
 ) {
     val bypassedCount = apps.count { it.bypassVpn }
-    val installedCount = apps.count { it.isInstalled }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -714,68 +770,114 @@ private fun RussianAppsTab(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Автообход российских приложений",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Найдено на телефоне: $installedCount · в обходе VPN: $bypassedCount",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Обход VPN (РФ, Android Auto и свои)",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Только установленные на телефоне: ${apps.size} · в обходе VPN: $bypassedCount",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        FilledTonalButton(onClick = onRescan, shape = RoundedCornerShape(12.dp)) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Скан", fontSize = 12.sp)
+                        }
                     }
-                    FilledTonalButton(onClick = onRescan, shape = RoundedCornerShape(12.dp)) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Скан", fontSize = 12.sp)
+
+                    Button(
+                        onClick = onOpenAddCustomApp,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Добавить своё приложение в обход VPN", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
 
-        items(items = apps, key = { it.packageName }) { app ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+        if (apps.isEmpty()) {
+            item(key = "no_installed_ru_apps") {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = app.appName,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${app.packageName} · ${if (app.isInstalled) "установлено" else "правило"}",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    Text(
+                        text = "Установленные российские приложения или Android Auto не найдены. Нажмите «Добавить своё приложение», чтобы выбрать любое приложение вручную.",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+        } else {
+            items(items = apps, key = { it.packageName }) { app ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = app.appName,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${app.packageName} · ${app.category}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (app.isCustom) {
+                            IconButton(
+                                onClick = { onRemoveCustomApp(app.packageName) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Удалить из обхода",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = app.bypassVpn,
+                            onCheckedChange = { onToggleBypass(app.packageName) }
                         )
                     }
-                    Switch(
-                        checked = app.bypassVpn,
-                        onCheckedChange = { onToggleBypass(app.packageName) }
-                    )
                 }
             }
         }
@@ -1279,6 +1381,139 @@ private fun AddSubscriptionDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("Отмена")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AddCustomAppDialog(
+    installedApps: List<InstalledAppInfo>,
+    isLoading: Boolean,
+    alreadyAddedPackages: Set<String>,
+    onAddApp: (InstalledAppInfo) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var showSystemApps by remember { mutableStateOf(false) }
+
+    val filtered = remember(installedApps, query, showSystemApps) {
+        val q = query.trim().lowercase()
+        installedApps.filter { app ->
+            (showSystemApps || !app.isSystemApp) &&
+                (q.isEmpty() ||
+                    app.appName.lowercase().contains(q) ||
+                    app.packageName.lowercase().contains(q))
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Добавить приложение в обход", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("Поиск приложения...", fontSize = 13.sp) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Показать системные (${installedApps.count { it.isSystemApp }})",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = showSystemApps,
+                        onCheckedChange = { showSystemApps = it }
+                    )
+                }
+
+                if (isLoading) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(items = filtered, key = { it.packageName }) { app ->
+                            val isAdded = alreadyAddedPackages.contains(app.packageName)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !isAdded) { onAddApp(app) }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = app.appName,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = app.packageName,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    if (isAdded) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Уже в обходе",
+                                            tint = EmeraldConnected,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = "Добавить",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Готово")
             }
         }
     )

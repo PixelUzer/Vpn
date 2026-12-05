@@ -10,15 +10,6 @@ import java.lang.reflect.Proxy
 
 /**
  * Native v2rayNG-compatible Xray-core bridge powered by `2dust/AndroidLibXrayLite` (`libv2ray.aar`).
- *
- * Uses resilient reflection + dynamic CoreCallbackHandler proxy so the APK compiles reliably
- * across all AndroidLibXrayLite releases while calling the real native Xray core at runtime:
- * - Copies bundled geoip.dat & geosite.dat from APK assets to filesDir/xray-assets/
- * - Calls Libv2ray.initCoreEnv(assetDir, "")
- * - Instantiates CoreController via Libv2ray.newCoreController(callbackProxy)
- * - Calls startLoop(configJson, tunFd) matching Int or Long signature
- * - Exposes measureDelay(url) through the live Xray tunnel
- * - Logs every step, method signature, status callback, and error stacktrace to DiagnosticLogger
  */
 object XrayCoreBridge {
 
@@ -49,10 +40,28 @@ object XrayCoreBridge {
         }.getOrElse { err ->
             DiagnosticLogger.warn(
                 LogCategory.CORE,
-                "Файл $assetName отсутствует в APK assets (${err.javaClass.simpleName}: ${err.message}). Маршрутизация продолжит работать по доменным правилам."
+                "Файл $assetName отсутствует в APK assets (${err.javaClass.simpleName}: ${err.message})."
             )
             false
         }
+    }
+
+    fun ensureCoreEnv(context: Context): Boolean {
+        if (coreEnvInitialized) return true
+        ensureGeoAssets(context)
+        val assetDir = File(context.filesDir, "xray-assets").absolutePath
+        return runCatching {
+            val libClass = Class.forName("libv2ray.Libv2ray")
+            val initMethod = libClass.methods.firstOrNull {
+                it.name == "initCoreEnv" && it.parameterCount == 2
+            }
+            if (initMethod != null) {
+                initMethod.invoke(null, assetDir, "")
+                coreEnvInitialized = true
+                DiagnosticLogger.info(LogCategory.CORE, "Libv2ray.initCoreEnv OK (assets=$assetDir)")
+            }
+            true
+        }.getOrDefault(false)
     }
 
     fun runSelfCheck(context: Context): CoreSelfCheck {
@@ -82,6 +91,36 @@ object XrayCoreBridge {
         )
     }
 
+    /**
+     * Real end-to-end proxy delay test via `Libv2ray.measureOutboundDelay(configJson, url)`.
+     * Sends an actual HTTP 204 request THROUGH the server config — returns positive ms ONLY when
+     * internet is available and the VPN server genuinely proxies traffic!
+     */
+    fun measureOutboundDelay(
+        context: Context,
+        testConfigJson: String,
+        testUrl: String = "https://www.google.com/generate_204"
+    ): Pair<Int?, String?> {
+        ensureCoreEnv(context)
+        return runCatching {
+            val libClass = Class.forName("libv2ray.Libv2ray")
+            val method = libClass.methods.firstOrNull {
+                it.name == "measureOutboundDelay" && it.parameterCount == 2
+            } ?: return null to "Метод Libv2ray.measureOutboundDelay не найден"
+
+            val res = method.invoke(null, testConfigJson, testUrl)
+            val delayMs = when (res) {
+                is Long -> res.toInt()
+                is Int -> res
+                else -> -1
+            }
+            if (delayMs > 0) delayMs to null else null to "Нет ответа через прокси ($delayMs)"
+        }.getOrElse { err ->
+            val cause = err.cause ?: err
+            null to "${cause.javaClass.simpleName}: ${cause.message}"
+        }
+    }
+
     fun saveAndStartCore(context: Context, configJson: String, tunFd: Int): Boolean {
         lastConfigJson = configJson
         val configFile = File(context.filesDir, "xray-config.json")
@@ -90,25 +129,11 @@ object XrayCoreBridge {
                 DiagnosticLogger.error(LogCategory.CORE, "Не удалось записать xray-config.json", err)
             }
 
-        ensureGeoAssets(context)
-        val assetDir = File(context.filesDir, "xray-assets").absolutePath
+        ensureCoreEnv(context)
 
         return runCatching {
             val libClass = Class.forName("libv2ray.Libv2ray")
             val callbackInterface = Class.forName("libv2ray.CoreCallbackHandler")
-
-            if (!coreEnvInitialized) {
-                val initMethod = libClass.methods.firstOrNull {
-                    it.name == "initCoreEnv" && it.parameterCount == 2
-                }
-                if (initMethod != null) {
-                    initMethod.invoke(null, assetDir, "")
-                    coreEnvInitialized = true
-                    DiagnosticLogger.info(LogCategory.CORE, "Libv2ray.initCoreEnv OK (assets=$assetDir)")
-                } else {
-                    DiagnosticLogger.warn(LogCategory.CORE, "Метод Libv2ray.initCoreEnv(2 args) не найден — продолжаю без initCoreEnv")
-                }
-            }
 
             stopCore()
 
@@ -163,7 +188,7 @@ object XrayCoreBridge {
                     startLoop2.invoke(controller, configJson, fdArg)
                     DiagnosticLogger.info(
                         LogCategory.CORE,
-                        "Xray core запущен через startLoop(config, tunFd=$tunFd) [${secondParam.simpleName}]"
+                        "Xray core запущен через startLoop(config + tun-in, tunFd=$tunFd) [${secondParam.simpleName}]"
                     )
                 }
                 startLoop1 != null -> {

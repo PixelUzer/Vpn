@@ -180,9 +180,11 @@ class RuFlowVpnService : VpnService() {
             VpnRuntimeState.setActiveServer(server)
 
             startForegroundCompat(
-                buildStatusNotification("Подключение к ${server.name}...", "Обход РФ-приложений активен")
+                buildStatusNotification("Подключение к ${server.name}...", "Обход РФ и Android Auto активен")
             )
 
+            // Stop previous Xray core BEFORE closing old TUN interface
+            XrayCoreBridge.stopCore()
             runCatching { vpnInterface?.close() }
             vpnInterface = null
 
@@ -192,57 +194,62 @@ class RuFlowVpnService : VpnService() {
                 .addAddress("10.16.0.2", 30)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
-                .addDnsServer("77.88.8.8")
 
-            // Exclude our own client from VPN loop
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            // Exclude our own client from VPN loop so Xray outbound sockets reach the real internet
             runCatching { builder.addDisallowedApplication(packageName) }
 
-            // Automatically bypass all Russian apps on Android 16 at VpnService OS level
+            // Automatically bypass installed Russian apps + Android Auto + user custom apps
             var bypassedCount = 0
-            var skippedCount = 0
             for (pkg in VpnRuntimeState.bypassedPackages) {
                 if (pkg == packageName) continue
                 if (runCatching { builder.addDisallowedApplication(pkg) }.isSuccess) {
                     bypassedCount++
-                } else {
-                    skippedCount++
                 }
             }
             DiagnosticLogger.info(
                 LogCategory.BYPASS,
-                "Split-tunnel применён: обойдено $bypassedCount РФ-приложений (не установлено/пропущено: $skippedCount)"
+                "Split-tunnel применён: обойдено $bypassedCount приложений (РФ + Android Auto + пользовательские)"
             )
 
             val tun = builder.establish()
             if (tun == null) {
                 DiagnosticLogger.error(
                     LogCategory.VPN,
-                    "VpnService.Builder.establish() вернул null — возможно, не выдано разрешение VPN или занят другой VPN-профиль."
+                    "VpnService.Builder.establish() вернул null — проверьте разрешение VPN."
                 )
                 stopVpnInternal("Не удалось создать VPN-интерфейс Android (establish == null).", isOutageCutoff = true)
                 return
             }
             vpnInterface = tun
-            DiagnosticLogger.info(LogCategory.VPN, "TUN-интерфейс создан (fd=${tun.fd}, mtu=1500)")
+            DiagnosticLogger.info(LogCategory.VPN, "TUN-интерфейс создан (fd=${tun.fd}, mtu=1500, dns=1.1.1.1->xray-dns-out)")
 
             val configJson = XrayConfigBuilder.buildConfigJson(server, VpnRuntimeState.domainRules)
             val coreStarted = XrayCoreBridge.saveAndStartCore(this, configJson, tun.fd)
             if (!coreStarted) {
-                DiagnosticLogger.warn(
+                DiagnosticLogger.error(
                     LogCategory.CORE,
-                    "Xray core не стартовал (проверьте наличие libv2ray.aar и вкладку «Логи»). Туннель остался в режиме диагностики."
+                    "Xray core не стартовал для «${server.name}». Проверьте вкладку «Логи»."
                 )
+                stopVpnInternal(
+                    "Не удалось запустить ядро Xray для «${server.name}». Подробности на вкладке «Логи».",
+                    isOutageCutoff = true
+                )
+                return
             }
 
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
             VpnRuntimeState.addLog(
                 "success",
-                "Подключён к «${server.name}» (${server.protocol.label}). В обходе РФ: $bypassedCount прил. · Xray=${if (coreStarted) "ОК" else "ошибка ядра"}"
+                "Подключён к «${server.name}» (${server.protocol.label}). В обходе: $bypassedCount прил. · TUN + Xray=ОК"
             )
 
             updateStatusNotification(
                 "Подключён: ${server.name}",
-                "Обход РФ ($bypassedCount прил.) · Watchdog TG/Google активен"
+                "Обход ($bypassedCount прил.) · Watchdog TG/Google активен"
             )
 
             startWatchdogLoop(server)
@@ -266,26 +273,23 @@ class RuFlowVpnService : VpnService() {
 
         watchdogJob = serviceScope.launch {
             var consecutiveFailures = 0
+            // Brief warm-up delay so Xray TUN + TLS/Reality handshake settles before first check
+            delay(3500L)
+
             while (isActive) {
-                delay(settings.intervalSec.coerceAtLeast(5) * 1000L)
                 val active = VpnRuntimeState.activeServer.value ?: break
 
-                val coreDelay = XrayCoreBridge.measureRealDelay("https://www.google.com/generate_204")
-                val serverPing = ServerPinger.pingTcp(active.host, active.port, settings.timeoutMs)
-                val targetProbe = ServerPinger.probeTelegramAndGoogle(
+                val targetProbe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
                     checkTelegram = settings.checkTelegram,
-                    checkGoogle = settings.checkGoogle,
-                    timeoutMs = settings.timeoutMs
+                    checkGoogle = settings.checkGoogle
                 )
 
-                val ok = (coreDelay != null && coreDelay > 0) ||
-                    (serverPing.reachable && targetProbe.isHealthy(settings.checkTelegram, settings.checkGoogle))
+                val ok = targetProbe.isHealthy(settings.checkTelegram, settings.checkGoogle)
 
                 if (ok) {
                     consecutiveFailures = 0
-                    val measuredMs = coreDelay?.toInt() ?: serverPing.latencyMs ?: targetProbe.avgLatencyMs
                     val updated = active.copy(
-                        latencyMs = measuredMs,
+                        latencyMs = targetProbe.avgLatencyMs ?: active.latencyMs,
                         status = ServerStatus.HEALTHY,
                         telegramOk = targetProbe.telegramOk,
                         googleOk = targetProbe.googleOk
@@ -295,43 +299,36 @@ class RuFlowVpnService : VpnService() {
                     consecutiveFailures++
                     VpnRuntimeState.addLog(
                         "warning",
-                        "Сбой проверки «${active.name}» ($consecutiveFailures/${settings.failureThreshold}): " +
-                            "TG=${if (targetProbe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (targetProbe.googleOk) "ОК" else "СБОЙ"}, XrayDelay=${coreDelay ?: "timeout"}"
+                        "Сбой проверки через туннель «${active.name}» ($consecutiveFailures/${settings.failureThreshold}): " +
+                            "TG=${if (targetProbe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (targetProbe.googleOk) "ОК" else "СБОЙ"}"
                     )
                     if (consecutiveFailures >= settings.failureThreshold) {
                         failedIdsInSession.add(active.id)
-                        attemptFailoverSwitch("Нет ответа Telegram/Google от «${active.name}»")
+                        attemptFailoverSwitch("Нет ответа Telegram/Google через «${active.name}»")
                         break
                     }
                 }
+                delay(settings.intervalSec.coerceAtLeast(5) * 1000L)
             }
         }
     }
 
     private suspend fun attemptFailoverSwitch(reason: String) {
         VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING)
-        VpnRuntimeState.addLog("warning", "$reason — ищу рабочий конфиг...")
+        VpnRuntimeState.addLog("warning", "$reason — ищу рабочий конфиг через Xray...")
 
         val candidates = VpnRuntimeState.serverPool
             .filter { it.id !in failedIdsInSession && it.status != ServerStatus.FAILED }
             .sortedBy { it.latencyMs ?: Int.MAX_VALUE }
 
         for (candidate in candidates) {
-            val probe = ServerPinger.pingTcp(
-                candidate.host,
-                candidate.port,
-                VpnRuntimeState.watchdogSettings.timeoutMs
-            )
-            if (probe.reachable) {
-                val ready = candidate.copy(
-                    latencyMs = probe.latencyMs,
-                    status = ServerStatus.HEALTHY
-                )
+            val (tested, _) = ServerPinger.pingSingleServerReal(this, candidate)
+            if (tested.status == ServerStatus.HEALTHY) {
                 VpnRuntimeState.addLog(
                     "success",
-                    "Автопереключение на рабочий сервер «${ready.name}» (${ready.latencyMs} мс)."
+                    "Автопереключение на рабочий сервер «${tested.name}» (${tested.latencyMs} мс)."
                 )
-                startTunnelForServer(ready)
+                startTunnelForServer(tested)
                 return
             } else {
                 failedIdsInSession.add(candidate.id)

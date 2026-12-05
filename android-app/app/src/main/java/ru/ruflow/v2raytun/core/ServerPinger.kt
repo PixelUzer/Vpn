@@ -1,5 +1,8 @@
 package ru.ruflow.v2raytun.core
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -7,17 +10,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.VpnServer
-import java.net.InetSocketAddress
-import java.net.Socket
+import ru.ruflow.v2raytun.vpn.XrayCoreBridge
+import java.util.concurrent.atomic.AtomicInteger
 
 object ServerPinger {
 
-    data class ProbeOutcome(
-        val reachable: Boolean,
-        val latencyMs: Int?
-    )
+    private const val REAL_TEST_URL = "https://www.google.com/generate_204"
+    private const val TELEGRAM_TEST_URL = "https://api.telegram.org"
 
     data class WatchdogProbeResult(
         val telegramOk: Boolean,
@@ -31,70 +33,125 @@ object ServerPinger {
         }
     }
 
-    suspend fun pingTcp(host: String, port: Int, timeoutMs: Int = 2200): ProbeOutcome =
-        withContext(Dispatchers.IO) {
-            if (host.isBlank() || port !in 1..65535) {
-                return@withContext ProbeOutcome(false, null)
-            }
-            val started = System.currentTimeMillis()
-            runCatching {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(host, port), timeoutMs)
-                }
-                val elapsed = (System.currentTimeMillis() - started).toInt().coerceAtLeast(1)
-                ProbeOutcome(true, elapsed)
-            }.getOrElse {
-                ProbeOutcome(false, null)
-            }
+    fun hasActiveInternet(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Real end-to-end VPN server ping via `Libv2ray.measureOutboundDelay`.
+     * Sends an actual HTTP 204 request through the server's VLESS/VMess/Trojan/SS tunnel.
+     * Eliminates fake 8ms ISP/DPI TCP-only pings and offline false positives.
+     */
+    suspend fun pingSingleServerReal(
+        context: Context,
+        server: VpnServer,
+        testUrl: String = REAL_TEST_URL
+    ): Pair<VpnServer, String?> = withContext(Dispatchers.IO) {
+        if (!hasActiveInternet(context)) {
+            return@withContext server.copy(
+                latencyMs = null,
+                status = ServerStatus.FAILED,
+                googleOk = false,
+                telegramOk = false
+            ) to "Нет подключения к интернету"
         }
 
-    suspend fun probeTelegramAndGoogle(
+        val testConfig = XrayConfigBuilder.buildDelayTestConfigJson(server)
+            ?: return@withContext server.copy(
+                latencyMs = null,
+                status = ServerStatus.FAILED
+            ) to "Протокол ${server.protocol.label} не поддерживается ядром Xray"
+
+        val (delayMs, errMsg) = XrayCoreBridge.measureOutboundDelay(context, testConfig, testUrl)
+        if (delayMs != null && delayMs > 0) {
+            server.copy(
+                latencyMs = delayMs,
+                status = ServerStatus.HEALTHY,
+                googleOk = true
+            ) to null
+        } else {
+            server.copy(
+                latencyMs = null,
+                status = ServerStatus.FAILED,
+                googleOk = false
+            ) to errMsg
+        }
+    }
+
+    /**
+     * Real Watchdog health check through the running Xray core (`measureDelay`).
+     * Probes Google and Telegram directly through the active VPN tunnel.
+     */
+    suspend fun probeActiveTunnelTelegramAndGoogle(
         checkTelegram: Boolean,
-        checkGoogle: Boolean,
-        timeoutMs: Int = 2500
-    ): WatchdogProbeResult = coroutineScope {
-        val tgDeferred = async {
-            if (checkTelegram) pingTcp("api.telegram.org", 443, timeoutMs)
-            else ProbeOutcome(true, null)
-        }
-        val ggDeferred = async {
-            if (checkGoogle) pingTcp("www.google.com", 443, timeoutMs)
-            else ProbeOutcome(true, null)
-        }
-        val tg = tgDeferred.await()
-        val gg = ggDeferred.await()
-        val latencies = listOfNotNull(tg.latencyMs, gg.latencyMs)
+        checkGoogle: Boolean
+    ): WatchdogProbeResult = withContext(Dispatchers.IO) {
+        val ggDelay = if (checkGoogle) XrayCoreBridge.measureRealDelay(REAL_TEST_URL) else 1L
+        val tgDelay = if (checkTelegram) XrayCoreBridge.measureRealDelay(TELEGRAM_TEST_URL) else 1L
+
+        val ggOk = !checkGoogle || (ggDelay != null && ggDelay > 0)
+        val tgOk = !checkTelegram || (tgDelay != null && tgDelay > 0)
+        val samples = listOfNotNull(
+            if (checkGoogle) ggDelay?.toInt() else null,
+            if (checkTelegram) tgDelay?.toInt() else null
+        ).filter { it > 0 }
+
         WatchdogProbeResult(
-            telegramOk = tg.reachable,
-            googleOk = gg.reachable,
-            avgLatencyMs = if (latencies.isNotEmpty()) latencies.average().toInt() else null
+            telegramOk = tgOk,
+            googleOk = ggOk,
+            avgLatencyMs = if (samples.isNotEmpty()) samples.average().toInt() else null
         )
     }
 
     /**
-     * High-concurrency bounded pinger designed for 250–1000+ configs without UI jank.
+     * Concurrent real Xray outbound delay test across large subscriptions (250–600+ servers).
+     * Uses bounded concurrency (`maxConcurrency = 8`) to keep RAM/CPU smooth and reports live progress.
      */
-    suspend fun pingAllServers(
+    suspend fun pingAllServersReal(
+        context: Context,
         servers: List<VpnServer>,
-        timeoutMs: Int = 2000,
-        maxConcurrency: Int = 24
+        maxConcurrency: Int = 8,
+        onProgress: (checked: Int, total: Int, healthy: Int) -> Unit = { _, _, _ -> }
     ): List<VpnServer> = coroutineScope {
+        if (!hasActiveInternet(context)) {
+            DiagnosticLogger.warn(LogCategory.PING, "Пинг отменён: на устройстве нет подключения к интернету.")
+            return@coroutineScope servers.map {
+                it.copy(latencyMs = null, status = ServerStatus.FAILED, googleOk = false, telegramOk = false)
+            }
+        }
+
+        XrayCoreBridge.ensureCoreEnv(context)
+
+        val total = servers.size
+        val checkedCounter = AtomicInteger(0)
+        val healthyCounter = AtomicInteger(0)
+        val loggedSampleErrors = AtomicInteger(0)
         val semaphore = Semaphore(maxConcurrency)
+
         servers.map { server ->
             async(Dispatchers.IO) {
                 semaphore.withPermit {
-                    val outcome = pingTcp(server.host, server.port, timeoutMs)
-                    if (outcome.reachable) {
-                        server.copy(
-                            latencyMs = outcome.latencyMs,
-                            status = ServerStatus.HEALTHY
-                        )
+                    val (updated, errMsg) = pingSingleServerReal(context, server, REAL_TEST_URL)
+                    val checked = checkedCounter.incrementAndGet()
+                    val healthy = if (updated.status == ServerStatus.HEALTHY) {
+                        healthyCounter.incrementAndGet()
                     } else {
-                        server.copy(
-                            latencyMs = null,
-                            status = ServerStatus.FAILED
-                        )
+                        if (errMsg != null && loggedSampleErrors.incrementAndGet() <= 3) {
+                            DiagnosticLogger.warn(
+                                LogCategory.PING,
+                                "Пример сбоя «${server.name}» (${server.protocol.label}): $errMsg"
+                            )
+                        }
+                        healthyCounter.get()
                     }
+                    if (checked == total || checked % 5 == 0) {
+                        onProgress(checked, total, healthy)
+                    }
+                    updated
                 }
             }
         }.awaitAll()

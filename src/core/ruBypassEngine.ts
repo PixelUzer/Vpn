@@ -9,6 +9,16 @@ import type {
 
 export const DEFAULT_RUSSIAN_APPS: RussianAppEntry[] = [
   {
+    id: 'app-android-auto',
+    name: 'Android Auto',
+    packageId: 'com.google.android.projection.gearhead',
+    desktopProcess: 'androidauto.exe',
+    category: 'Связь и транспорт',
+    bypassVpn: true,
+    autoDetected: true,
+    detectionReason: 'Автообход Android Auto (требует прямое подключение)',
+  },
+  {
     id: 'app-gosuslugi',
     name: 'Госуслуги',
     packageId: 'ru.rostel',
