@@ -1,0 +1,219 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  generateLargeSubscription,
+  parseProxyUri,
+  parseSubscriptionPayload,
+} from './configParser';
+import {
+  DEFAULT_RU_DOMAIN_RULES,
+  DEFAULT_RUSSIAN_APPS,
+  detectRussianAppsFromList,
+  evaluateRoute,
+  generateAndroid16BuildSpec,
+  generateSingBoxConfig,
+  generateXrayRoutingConfig,
+} from './ruBypassEngine';
+import {
+  computeFailoverDecision,
+  DEFAULT_WATCHDOG_CONFIG,
+  isProbeHealthy,
+  selectNextWorkingServer,
+} from './failoverEngine';
+
+test('configParser: parses VLESS, VMess, Trojan, Hysteria2, and Base64 subscription payloads', () => {
+  const vless = parseProxyUri(
+    'vless://uuid-123@nl-01.example.com:443?security=reality&type=tcp#NL%20Amsterdam%20Fast',
+    'sub-1',
+    'Test Sub',
+    1
+  );
+  assert.ok(vless);
+  assert.equal(vless.protocol, 'VLESS');
+  assert.equal(vless.countryCode, 'NL');
+  assert.equal(vless.host, 'nl-01.example.com');
+  assert.equal(vless.port, 443);
+
+  const vmessJson = JSON.stringify({
+    add: 'de-01.example.com',
+    port: '8443',
+    ps: 'DE Frankfurt Node',
+    net: 'ws',
+    tls: 'tls',
+  });
+  const vmessUri = `vmess://${Buffer.from(vmessJson).toString('base64')}`;
+  const trojanUri = 'trojan://secret@fi-01.example.com:443#FI%20Helsinki';
+  const rawPayload = `${vmessUri}\n${trojanUri}\nhy2://pass@se-01.example.com:2083#SE%20Stockholm`;
+  const base64Sub = Buffer.from(rawPayload).toString('base64');
+
+  const parsed = parseSubscriptionPayload(base64Sub, 'sub-2', 'Base64 Sub');
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].protocol, 'VMess');
+  assert.equal(parsed[0].countryCode, 'DE');
+  assert.equal(parsed[1].protocol, 'Trojan');
+  assert.equal(parsed[1].countryCode, 'FI');
+  assert.equal(parsed[2].protocol, 'Hysteria2');
+  assert.equal(parsed[2].countryCode, 'SE');
+});
+
+test('configParser: generates 300+ deterministic configs with healthy first node', () => {
+  const pool = generateLargeSubscription(300, 2026);
+  assert.equal(pool.length, 300);
+  assert.equal(pool[0].status, 'healthy');
+  assert.equal(pool[0].telegramOk, true);
+  assert.equal(pool[0].googleOk, true);
+  assert.ok(pool.some((s) => s.status === 'failed'));
+  assert.ok(pool.some((s) => s.status === 'degraded'));
+});
+
+test('ruBypassEngine: auto-detects Russian apps and keeps foreign apps routed via VPN', () => {
+  const rawAdbOutput = [
+    'package:ru.tinkoff.investing',
+    'package:ru.custom.moscowtransport',
+    'package:ru.rutube.app',
+    'package:com.kaspersky.kes',
+    'package:org.telegram.messenger',
+    'package:com.google.android.youtube',
+    'package:ru.sberbankmobile', // already known
+    '1cv8.exe',
+  ].join('\n');
+
+  const result = detectRussianAppsFromList(rawAdbOutput, DEFAULT_RUSSIAN_APPS);
+  assert.equal(result.alreadyKnownCount, 1);
+  assert.equal(result.detectedRuApps.length, 5);
+  assert.ok(result.detectedRuApps.every((a) => a.bypassVpn === true));
+  const rutube = result.detectedRuApps.find((a) => a.packageId === 'ru.rutube.app');
+  assert.ok(rutube, 'ru.rutube.app should keep its exact Android packageId');
+  assert.equal(rutube.desktopProcess, 'rutube.exe');
+  assert.deepEqual(result.ignoredForeignApps, [
+    'org.telegram.messenger',
+    'com.google.android.youtube',
+  ]);
+});
+
+test('ruBypassEngine: routes RU sites (.ru, .рф, mos.ru, gosuslugi.ru, avito.ru, vk.com) directly and foreign sites via VPN', () => {
+  const directCases = [
+    'https://www.mos.ru/uslugi/',
+    'gosuslugi.ru',
+    'esia.gosuslugi.ru',
+    'avito.ru',
+    'avito.st',
+    'vk.com',
+    'yastatic.net',
+    'президент.рф',
+    'sub.example.xn--p1ai',
+    'nalog.gov.ru',
+    'ru.sberbankmobile',
+  ];
+
+  for (const target of directCases) {
+    const res = evaluateRoute(target, DEFAULT_RU_DOMAIN_RULES, DEFAULT_RUSSIAN_APPS, true);
+    assert.equal(res.decision, 'direct', `Expected direct bypass for ${target}, got ${res.decision}`);
+  }
+
+  const proxyCases = ['youtube.com', 'api.telegram.org', 'google.com', 'github.com', 'instagram.com'];
+  for (const target of proxyCases) {
+    const res = evaluateRoute(target, DEFAULT_RU_DOMAIN_RULES, DEFAULT_RUSSIAN_APPS, true);
+    assert.equal(res.decision, 'proxy', `Expected proxy for ${target}, got ${res.decision}`);
+  }
+});
+
+test('ruBypassEngine: exports valid Xray/v2RayTun and Sing-box JSON configs with RU bypass rules', () => {
+  const servers = generateLargeSubscription(20, 42);
+  const xrayJson = generateXrayRoutingConfig(DEFAULT_RU_DOMAIN_RULES, DEFAULT_RUSSIAN_APPS, true);
+  const xrayObj = JSON.parse(xrayJson);
+  assert.ok(Array.isArray(xrayObj.routing.rules));
+  assert.ok(xrayObj.routing.rules[0].domain.includes('geosite:category-ru'));
+  assert.ok(xrayObj.routing.rules[0].domain.includes('domain:mos.ru'));
+  assert.ok(xrayObj.routing.rules[0].domain.includes('domain:gosuslugi.ru'));
+  assert.ok(xrayObj.v2rayTunSplitTunnel.androidPackages.includes('ru.sberbankmobile'));
+  assert.equal(xrayObj.targetPlatform.targetSdk, 36);
+  assert.equal(xrayObj.v2rayTunSplitTunnel.androidApiTarget, 36);
+
+  const singBoxJson = generateSingBoxConfig(
+    DEFAULT_RU_DOMAIN_RULES,
+    DEFAULT_RUSSIAN_APPS,
+    servers,
+    DEFAULT_WATCHDOG_CONFIG
+  );
+  const singBoxObj = JSON.parse(singBoxJson);
+  assert.equal(singBoxObj.route.final, 'auto-failover');
+  assert.ok(singBoxObj.route.rules[0].package_name.includes('com.avito.android'));
+
+  const android16Spec = generateAndroid16BuildSpec(DEFAULT_RUSSIAN_APPS, DEFAULT_WATCHDOG_CONFIG);
+  assert.match(android16Spec, /compileSdk = 36/);
+  assert.match(android16Spec, /targetSdk = 36/);
+  assert.match(android16Spec, /useLegacyPackaging = false/);
+  assert.match(android16Spec, /addDisallowedApplication/);
+  assert.match(android16Spec, /ru\.sberbankmobile/);
+  assert.match(android16Spec, /com\.avito\.android/);
+});
+
+test('failoverEngine: keeps healthy node, auto-switches on Telegram/Google failure, and disconnects when no healthy node exists', () => {
+  const servers = generateLargeSubscription(10, 100);
+  // Make node 0 active, node 1 healthy fast (30ms), rest failed
+  servers.forEach((s, idx) => {
+    if (idx === 0) {
+      s.status = 'healthy';
+      s.latencyMs = 45;
+      s.telegramOk = true;
+      s.googleOk = true;
+    } else if (idx === 1) {
+      s.status = 'healthy';
+      s.latencyMs = 30;
+      s.telegramOk = true;
+      s.googleOk = true;
+    } else {
+      s.status = 'failed';
+      s.latencyMs = null;
+      s.telegramOk = false;
+      s.googleOk = false;
+    }
+  });
+
+  // 1. Healthy probe -> keep
+  assert.equal(
+    isProbeHealthy({ serverId: servers[0].id, telegramOk: true, googleOk: true, latencyMs: 42 }, DEFAULT_WATCHDOG_CONFIG),
+    true
+  );
+
+  // 2. First failure (threshold=2) -> retry_wait
+  const step1 = computeFailoverDecision({
+    activeServer: servers[0],
+    probe: { serverId: servers[0].id, telegramOk: false, googleOk: true, latencyMs: 120 },
+    consecutiveFailures: 0,
+    servers,
+    triedFailedIds: new Set(),
+    config: DEFAULT_WATCHDOG_CONFIG,
+  });
+  assert.equal(step1.action, 'retry_wait');
+  assert.equal(step1.consecutiveFailures, 1);
+
+  // 3. Second failure -> auto-switch to node 1
+  const step2 = computeFailoverDecision({
+    activeServer: servers[0],
+    probe: { serverId: servers[0].id, telegramOk: false, googleOk: false, latencyMs: null },
+    consecutiveFailures: 1,
+    servers,
+    triedFailedIds: new Set(),
+    config: DEFAULT_WATCHDOG_CONFIG,
+  });
+  assert.equal(step2.action, 'switch');
+  assert.equal(step2.nextServer.id, servers[1].id);
+
+  // 4. Now node 1 also fails and no healthy servers remain -> disconnect_all_failed
+  const step3 = computeFailoverDecision({
+    activeServer: servers[1],
+    probe: { serverId: servers[1].id, telegramOk: false, googleOk: false, latencyMs: null },
+    consecutiveFailures: 1,
+    servers,
+    triedFailedIds: new Set([servers[0].id]),
+    config: DEFAULT_WATCHDOG_CONFIG,
+  });
+  assert.equal(step3.action, 'disconnect_all_failed');
+  assert.match(step3.notificationTitle, /отключён/i);
+
+  // Ensure selectNextWorkingServer returns null when all excluded
+  const none = selectNextWorkingServer(servers, new Set(servers.map((s) => s.id)), 'lowest-ping', 0);
+  assert.equal(none, null);
+});

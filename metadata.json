@@ -1,0 +1,6 @@
+{
+  "name": "v2RayTun RuFlow",
+  "description": "Доработанный клиент и конфигуратор v2RayTun с автообходом российских приложений и сайтов, виртуализацией 300+ серверов и автопереключением при сбоях.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
