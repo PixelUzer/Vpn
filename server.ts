@@ -1,9 +1,11 @@
 import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import { createZipArchive } from './src/core/zipBuilder.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -205,6 +207,82 @@ async function startServer() {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Ошибка загрузки подписки';
       return res.status(400).json({ error: message });
+    }
+  });
+
+  async function collectAndroidProjectFiles(): Promise<Array<{ path: string; content: string; size: number }>> {
+    const collected: Array<{ path: string; content: string; size: number }> = [];
+
+    const addSingleFile = async (relPath: string) => {
+      const absPath = path.resolve(__dirname, relPath);
+      if (!absPath.startsWith(__dirname + path.sep)) return;
+      try {
+        const stat = await fs.stat(absPath);
+        if (!stat.isFile()) return;
+        const content = await fs.readFile(absPath, 'utf8');
+        collected.push({
+          path: relPath.replace(/\\/g, '/'),
+          content,
+          size: Buffer.byteLength(content, 'utf8'),
+        });
+      } catch {
+        // Ignore missing optional file
+      }
+    };
+
+    const walkDir = async (relDir: string) => {
+      const absDir = path.resolve(__dirname, relDir);
+      if (!absDir.startsWith(__dirname + path.sep)) return;
+      let entries;
+      try {
+        entries = await fs.readdir(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name === 'build' || entry.name === '.gradle' || entry.name === '.idea') continue;
+        const childRel = `${relDir}/${entry.name}`;
+        if (entry.isDirectory()) {
+          await walkDir(childRel);
+        } else if (entry.isFile()) {
+          await addSingleFile(childRel);
+        }
+      }
+    };
+
+    await addSingleFile('.github/workflows/build-android-apk.yml');
+    await addSingleFile('README.md');
+    await walkDir('android-app');
+    return collected;
+  }
+
+  // Return all real native Android 16 + GitHub Actions files for inspection
+  app.get('/api/android-project/files', async (_req, res) => {
+    try {
+      const files = await collectAndroidProjectFiles();
+      return res.json({ count: files.length, files });
+    } catch {
+      return res.status(500).json({ error: 'Не удалось прочитать файлы Android-проекта' });
+    }
+  });
+
+  // Stream downloadable ZIP archive ready to push straight to GitHub for APK builds
+  app.get('/api/android-project.zip', async (_req, res) => {
+    try {
+      const files = await collectAndroidProjectFiles();
+      const zipBuffer = createZipArchive(
+        files.map((f) => ({ path: f.path, content: f.content }))
+      );
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="v2rayNG-RuFlow-android16-github.zip"'
+      );
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      return res.send(zipBuffer);
+    } catch {
+      return res.status(500).json({ error: 'Не удалось собрать ZIP-архив Android-проекта' });
     }
   });
 

@@ -1,0 +1,1285 @@
+package ru.ruflow.v2raytun.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import ru.ruflow.v2raytun.core.RuBypassEngine
+import ru.ruflow.v2raytun.model.ConnectionState
+import ru.ruflow.v2raytun.model.CoreSelfCheck
+import ru.ruflow.v2raytun.model.DiagnosticLogRecord
+import ru.ruflow.v2raytun.model.LogCategory
+import ru.ruflow.v2raytun.model.LogSeverity
+import ru.ruflow.v2raytun.model.RuDomainRule
+import ru.ruflow.v2raytun.model.RussianApp
+import ru.ruflow.v2raytun.model.ServerStatus
+import ru.ruflow.v2raytun.model.ThemeMode
+import ru.ruflow.v2raytun.model.VpnServer
+import ru.ruflow.v2raytun.model.WatchdogSettings
+import ru.ruflow.v2raytun.ui.theme.AmberWarning
+import ru.ruflow.v2raytun.ui.theme.CrimsonCutoff
+import ru.ruflow.v2raytun.ui.theme.EmeraldConnected
+import ru.ruflow.v2raytun.ui.theme.V2RayAccentBlue
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainAppScreen(
+    viewModel: MainViewModel,
+    onRequestStartVpn: () -> Unit
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var showAddDialog by remember { mutableStateOf(false) }
+
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+
+    val connectionState by viewModel.connectionState.collectAsState()
+    val activeServer by viewModel.activeServer.collectAsState()
+    val cutoffMessage by viewModel.cutoffMessage.collectAsState()
+    val servers by viewModel.servers.collectAsState()
+    val russianApps by viewModel.russianApps.collectAsState()
+    val domainRules by viewModel.domainRules.collectAsState()
+    val watchdogSettings by viewModel.watchdogSettings.collectAsState()
+    val diagnosticRecords by viewModel.diagnosticRecords.collectAsState()
+    val selfCheck by viewModel.selfCheck.collectAsState()
+    val isPinging by viewModel.isPinging.collectAsState()
+    val pingSummary by viewModel.pingSummary.collectAsState()
+    val themeMode by viewModel.themeMode.collectAsState()
+    val dynamicColor by viewModel.dynamicColor.collectAsState()
+    val isImporting by viewModel.isImporting.collectAsState()
+    val importStatus by viewModel.importStatus.collectAsState()
+
+    val errorCount = remember(diagnosticRecords) {
+        diagnosticRecords.count { it.severity == LogSeverity.ERROR || it.severity == LogSeverity.CRASH }
+    }
+
+    val tabTitle = when (selectedTab) {
+        0 -> "v2rayNG RuFlow"
+        1 -> "Приложения РФ"
+        2 -> "Сайты РФ"
+        3 -> "Настройки и тема"
+        else -> "Диагностика и логи"
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = tabTitle,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                actions = {
+                    Button(
+                        onClick = {
+                            viewModel.clearImportStatus()
+                            showAddDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.padding(end = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Добавить сервер или подписку",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(text = "Добавить", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp
+            ) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
+                    label = { Text("Серверы", maxLines = 1, fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Rounded.Smartphone, contentDescription = null) },
+                    label = { Text("Прил. РФ", maxLines = 1, fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Rounded.Language, contentDescription = null) },
+                    label = { Text("Сайты РФ", maxLines = 1, fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                    label = { Text("Настр.", maxLines = 1, fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = { selectedTab = 4 },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Rounded.BugReport,
+                            contentDescription = null,
+                            tint = if (errorCount > 0 && selectedTab != 4) CrimsonCutoff
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = if (errorCount > 0) "Логи ($errorCount)" else "Логи",
+                            maxLines = 1,
+                            fontSize = 11.sp
+                        )
+                    }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (selectedTab) {
+                0 -> HomeServersTab(
+                    connectionState = connectionState,
+                    activeServer = activeServer,
+                    cutoffMessage = cutoffMessage,
+                    servers = servers,
+                    isPinging = isPinging,
+                    pingSummary = pingSummary,
+                    onToggleVpn = {
+                        if (connectionState == ConnectionState.CONNECTED ||
+                            connectionState == ConnectionState.CONNECTING ||
+                            connectionState == ConnectionState.SWITCHING
+                        ) {
+                            viewModel.stopVpnService()
+                        } else {
+                            onRequestStartVpn()
+                        }
+                    },
+                    onPingAll = { viewModel.pingAllServers() },
+                    onSelectServer = { viewModel.selectServer(it) },
+                    onDeleteServer = { viewModel.deleteServer(it) },
+                    onOpenImport = { showAddDialog = true },
+                    onDismissCutoff = { viewModel.dismissCutoffBanner() }
+                )
+
+                1 -> RussianAppsTab(
+                    apps = russianApps,
+                    onToggleBypass = { viewModel.toggleRussianAppBypass(it) },
+                    onRescan = { viewModel.rescanRussianApps() }
+                )
+
+                2 -> RussianSitesTab(
+                    rules = domainRules,
+                    onToggleRule = { viewModel.toggleDomainRule(it) },
+                    onAddDomain = { viewModel.addCustomDomainRule(it) }
+                )
+
+                3 -> WatchdogSettingsTab(
+                    settings = watchdogSettings,
+                    themeMode = themeMode,
+                    dynamicColor = dynamicColor,
+                    onUpdateSettings = { viewModel.updateWatchdogSettings(it) },
+                    onChangeTheme = { viewModel.setThemeMode(it) },
+                    onToggleDynamicColor = { viewModel.setDynamicColor(it) },
+                    onTestFailover = { viewModel.triggerManualFailoverTest() }
+                )
+
+                else -> DiagnosticLogsTab(
+                    selfCheck = selfCheck,
+                    records = diagnosticRecords,
+                    onRefreshCheck = { viewModel.refreshSelfCheck() },
+                    onCopyReport = {
+                        val ok = viewModel.copyDiagnosticReport()
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (ok) "Отчёт об ошибках скопирован в буфер обмена"
+                                else "Не удалось скопировать отчёт"
+                            )
+                        }
+                    },
+                    onShareLogs = { viewModel.shareDiagnosticLogFile(context) },
+                    onClearLogs = { viewModel.clearDiagnosticLogs() }
+                )
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        AddSubscriptionDialog(
+            isImporting = isImporting,
+            errorText = importStatus,
+            onDismiss = { showAddDialog = false },
+            onSubmit = { urlOrConfigs, name ->
+                viewModel.importFromUrlOrText(urlOrConfigs, name) {
+                    showAddDialog = false
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HomeServersTab(
+    connectionState: ConnectionState,
+    activeServer: VpnServer?,
+    cutoffMessage: String?,
+    servers: List<VpnServer>,
+    isPinging: Boolean,
+    pingSummary: String?,
+    onToggleVpn: () -> Unit,
+    onPingAll: () -> Unit,
+    onSelectServer: (VpnServer) -> Unit,
+    onDeleteServer: (String) -> Unit,
+    onOpenImport: () -> Unit,
+    onDismissCutoff: () -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+
+    val filteredServers = remember(servers, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) servers
+        else servers.filter {
+            it.name.lowercase().contains(q) ||
+                it.host.lowercase().contains(q) ||
+                it.protocol.label.lowercase().contains(q)
+        }
+    }
+
+    val isConnected = connectionState == ConnectionState.CONNECTED
+    val isBusy = connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.SWITCHING
+    val isCutoff = connectionState == ConnectionState.FAILED_CUTOFF
+
+    val heroColor = when {
+        isConnected -> EmeraldConnected
+        isCutoff -> CrimsonCutoff
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    val heroButtonLabel = when (connectionState) {
+        ConnectionState.CONNECTED -> "Отключить VPN"
+        ConnectionState.CONNECTING -> "Подключение..."
+        ConnectionState.SWITCHING -> "Автосмена..."
+        ConnectionState.FAILED_CUTOFF -> "Повторить"
+        ConnectionState.DISCONNECTED -> "Включить VPN"
+    }
+
+    val readoutLabel = when {
+        isConnected -> "Подключён к серверу"
+        isBusy -> "Установка соединения..."
+        isCutoff -> "VPN отключён · нет рабочих серверов"
+        activeServer != null -> "Выбранный профиль (VPN отключён)"
+        else -> "Профиль не выбран"
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (cutoffMessage != null) {
+            item(key = "cutoff_banner") {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CrimsonCutoff.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, CrimsonCutoff.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = CrimsonCutoff
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Рабочие конфиги не найдены",
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = cutoffMessage,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        TextButton(onClick = onDismissCutoff) {
+                            Text("Понятно")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Giant Material 3 Hero VPN Toggle + Active Server Readout
+        item(key = "hero_vpn_button") {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 26.dp, horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(196.dp)
+                            .clip(CircleShape)
+                            .background(heroColor.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(176.dp)
+                                .clip(CircleShape)
+                                .background(heroColor)
+                                .clickable(onClick = onToggleVpn),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PowerSettingsNew,
+                                    contentDescription = heroButtonLabel,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(56.dp)
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = heroButtonLabel,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Text(
+                        text = readoutLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isConnected) EmeraldConnected else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = activeServer?.name ?: "Добавьте сервер или подписку",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                    if (activeServer != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val pingText = activeServer.latencyMs?.let { "$it мс" } ?: "не проверен"
+                        Text(
+                            text = "${activeServer.protocol.label} · ${activeServer.host} · $pingText",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        // v2rayNG-style Search + Ping toolbar
+        item(key = "ping_and_search") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Поиск среди ${servers.size} профилей...", fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = onPingAll,
+                        enabled = !isPinging && servers.isNotEmpty(),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 16.dp)
+                    ) {
+                        if (isPinging) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = "Пинг серверов",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Пинг", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (pingSummary != null) {
+                    Text(
+                        text = pingSummary,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Virtualized LazyColumn in iconic v2rayNG Material 3 card style (smooth at 250–1000+ profiles)
+        if (servers.isEmpty()) {
+            item(key = "empty_servers") {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "Список профилей пуст",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Нажмите «+ Добавить» в правом верхнем углу, чтобы импортировать подписку на 250+ серверов или вставить vless:// / vmess:// / trojan:// / ss://.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Button(onClick = onOpenImport) {
+                            Icon(Icons.Rounded.Add, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Добавить сервер / подписку")
+                        }
+                    }
+                }
+            }
+        } else {
+            items(
+                items = filteredServers,
+                key = { it.id }
+            ) { server ->
+                V2RayNgServerCard(
+                    server = server,
+                    isSelected = activeServer?.id == server.id,
+                    onClick = { onSelectServer(server) },
+                    onDelete = { onDeleteServer(server.id) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun V2RayNgServerCard(
+    server: VpnServer,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
+    // Classic v2rayNG profile card with crisp Material 3 surface + left selection accent bar
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) EmeraldConnected else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Iconic v2rayNG selection stripe
+            Box(
+                modifier = Modifier
+                    .width(5.dp)
+                    .fillMaxHeight()
+                    .background(if (isSelected) EmeraldConnected else Color.Transparent)
+            )
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 12.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = server.name,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "${server.protocol.label} · ${server.host}:${server.port}",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                val latencyLabel = when {
+                    server.status == ServerStatus.FAILED -> "Сбой"
+                    server.latencyMs != null -> "${server.latencyMs} мс"
+                    else -> "—"
+                }
+                val latencyColor = when {
+                    server.status == ServerStatus.FAILED -> CrimsonCutoff
+                    server.latencyMs != null && server.latencyMs < 120 -> EmeraldConnected
+                    server.latencyMs != null -> AmberWarning
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(
+                    text = latencyLabel,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = latencyColor
+                )
+
+                if (isSelected) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Активный сервер",
+                        tint = EmeraldConnected,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Удалить профиль",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RussianAppsTab(
+    apps: List<RussianApp>,
+    onToggleBypass: (String) -> Unit,
+    onRescan: () -> Unit
+) {
+    val bypassedCount = apps.count { it.bypassVpn }
+    val installedCount = apps.count { it.isInstalled }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "ru_apps_header") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Автообход российских приложений",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Найдено на телефоне: $installedCount · в обходе VPN: $bypassedCount",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FilledTonalButton(onClick = onRescan, shape = RoundedCornerShape(12.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Скан", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        items(items = apps, key = { it.packageName }) { app ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = app.appName,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${app.packageName} · ${if (app.isInstalled) "установлено" else "правило"}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = app.bypassVpn,
+                        onCheckedChange = { onToggleBypass(app.packageName) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RussianSitesTab(
+    rules: List<RuDomainRule>,
+    onToggleRule: (String) -> Unit,
+    onAddDomain: (String) -> Unit
+) {
+    var testInput by remember { mutableStateOf("mos.ru") }
+    var newDomainInput by remember { mutableStateOf("") }
+    val (isDirect, reason) = remember(testInput, rules) {
+        RuBypassEngine.shouldBypassDomain(testInput, rules)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "domain_tester") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Проверка маршрута сайта", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    OutlinedTextField(
+                        value = testInput,
+                        onValueChange = { testInput = it },
+                        label = { Text("Домен (mos.ru, gosuslugi.ru, avito.ru...)") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = reason,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isDirect) EmeraldConnected else V2RayAccentBlue
+                    )
+                }
+            }
+        }
+
+        item(key = "add_custom_domain") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = newDomainInput,
+                    onValueChange = { newDomainInput = it },
+                    placeholder = { Text("Добавить сайт (пример: nalog.ru)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        onAddDomain(newDomainInput)
+                        newDomainInput = ""
+                    }
+                ) {
+                    Text("ОК")
+                }
+            }
+        }
+
+        items(items = rules, key = { it.id }) { rule ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = rule.pattern,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = rule.description,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = rule.enabled,
+                        onCheckedChange = { onToggleRule(rule.id) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchdogSettingsTab(
+    settings: WatchdogSettings,
+    themeMode: ThemeMode,
+    dynamicColor: Boolean,
+    onUpdateSettings: (WatchdogSettings) -> Unit,
+    onChangeTheme: (ThemeMode) -> Unit,
+    onToggleDynamicColor: (Boolean) -> Unit,
+    onTestFailover: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "theme_card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Material 3 и True Dark AMOLED", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ThemeMode.entries.forEach { mode ->
+                            val selected = themeMode == mode
+                            Button(
+                                onClick = { onChangeTheme(mode) },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.background,
+                                    contentColor = if (selected) Color.White
+                                    else MaterialTheme.colorScheme.onSurface
+                                ),
+                                contentPadding = PaddingValues(vertical = 10.dp, horizontal = 4.dp)
+                            ) {
+                                Text(mode.label, fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    SettingSwitchRow(
+                        title = "Material You (Dynamic Color, сохраняя #000 в AMOLED)",
+                        checked = dynamicColor,
+                        onCheckedChange = onToggleDynamicColor
+                    )
+                }
+            }
+        }
+
+        item(key = "watchdog_card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Watchdog автопереключения (Telegram + Google)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(
+                        text = "Проверяет доступность Telegram и Google. При сбое перебирает конфиги до первого рабочего, а если рабочих нет — полностью отключает VPN и отправляет уведомление Android 16.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    HorizontalDivider()
+                    SettingSwitchRow(
+                        title = "Автопереключение Watchdog",
+                        checked = settings.enabled,
+                        onCheckedChange = { onUpdateSettings(settings.copy(enabled = it)) }
+                    )
+                    SettingSwitchRow(
+                        title = "Пинг Telegram (api.telegram.org)",
+                        checked = settings.checkTelegram,
+                        onCheckedChange = { onUpdateSettings(settings.copy(checkTelegram = it)) }
+                    )
+                    SettingSwitchRow(
+                        title = "Пинг Google (www.google.com)",
+                        checked = settings.checkGoogle,
+                        onCheckedChange = { onUpdateSettings(settings.copy(checkGoogle = it)) }
+                    )
+                    SettingSwitchRow(
+                        title = "Отключить VPN, если рабочих нет",
+                        checked = settings.autoDisconnectWhenEmpty,
+                        onCheckedChange = { onUpdateSettings(settings.copy(autoDisconnectWhenEmpty = it)) }
+                    )
+                    OutlinedButton(
+                        onClick = onTestFailover,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Проверить переключение на следующий сервер")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticLogsTab(
+    selfCheck: CoreSelfCheck?,
+    records: List<DiagnosticLogRecord>,
+    onRefreshCheck: () -> Unit,
+    onCopyReport: () -> Unit,
+    onShareLogs: () -> Unit,
+    onClearLogs: () -> Unit
+) {
+    var filterMode by remember { mutableStateOf("ALL") } // ALL | ERRORS | CORE | VPN
+
+    val filtered = remember(records, filterMode) {
+        when (filterMode) {
+            "ERRORS" -> records.filter {
+                it.severity == LogSeverity.ERROR || it.severity == LogSeverity.CRASH || it.severity == LogSeverity.WARN
+            }
+            "CORE" -> records.filter { it.category == LogCategory.CORE }
+            "VPN" -> records.filter { it.category == LogCategory.VPN || it.category == LogCategory.WATCHDOG }
+            else -> records
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Core & Android 16 Self-Check Diagnostic Card
+        item(key = "self_check_card") {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Самодиагностика v2rayNG Core",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onRefreshCheck, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Обновить диагностику", modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    if (selfCheck != null) {
+                        DiagStatusLine(
+                            label = "Android / ABI",
+                            value = "Android ${selfCheck.androidVersion} (API ${selfCheck.apiLevel}) · ${selfCheck.supportedAbis}",
+                            ok = true
+                        )
+                        DiagStatusLine(
+                            label = "Ядро Xray (libv2ray.aar)",
+                            value = selfCheck.libv2rayVersion,
+                            ok = selfCheck.libv2rayPresent
+                        )
+                        DiagStatusLine(
+                            label = "Базы маршрутизации РФ",
+                            value = "geoip.dat: ${if (selfCheck.geoipReady) "ОК" else "НЕТ"} · geosite.dat: ${if (selfCheck.geositeReady) "ОК" else "НЕТ"}",
+                            ok = selfCheck.geoipReady && selfCheck.geositeReady
+                        )
+                        if (selfCheck.lastCrashTimestamp != null) {
+                            DiagStatusLine(
+                                label = "Последний краш",
+                                value = selfCheck.lastCrashTimestamp,
+                                ok = false
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onCopyReport,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Скопировать отчёт", fontSize = 12.sp, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = onShareLogs,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Файл", fontSize = 12.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onClearLogs,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Очистить логи", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Filter Chips
+        item(key = "log_filters") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "ALL" to "Все (${records.size})",
+                    "ERRORS" to "Ошибки",
+                    "CORE" to "Xray",
+                    "VPN" to "VPN"
+                ).forEach { (id, label) ->
+                    FilterChip(
+                        selected = filterMode == id,
+                        onClick = { filterMode = id },
+                        label = { Text(label, fontSize = 12.sp, maxLines = 1) }
+                    )
+                }
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            item(key = "no_logs") {
+                Text(
+                    text = "Записей по выбранному фильтру пока нет.",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            }
+        } else {
+            items(items = filtered, key = { it.id }) { rec ->
+                val sevColor = when (rec.severity) {
+                    LogSeverity.CRASH, LogSeverity.ERROR -> CrimsonCutoff
+                    LogSeverity.WARN -> AmberWarning
+                    LogSeverity.INFO -> EmeraldConnected
+                    LogSeverity.DEBUG -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(
+                        1.dp,
+                        if (rec.severity == LogSeverity.ERROR || rec.severity == LogSeverity.CRASH)
+                            CrimsonCutoff.copy(alpha = 0.5f)
+                        else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "[${rec.severity.tag}] ${rec.category.label}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = sevColor
+                            )
+                            Text(
+                                text = rec.timestamp,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = rec.message,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (!rec.stackTrace.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.background,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = rec.stackTrace.take(900),
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = CrimsonCutoff,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagStatusLine(label: String, value: String, ok: Boolean) {
+    Column {
+        Text(text = label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = if (ok) EmeraldConnected else CrimsonCutoff
+        )
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = title, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun AddSubscriptionDialog(
+    isImporting: Boolean,
+    errorText: String?,
+    onDismiss: () -> Unit,
+    onSubmit: (String, String) -> Unit
+) {
+    var inputText by remember { mutableStateOf("") }
+    var subName by remember { mutableStateOf("Моя подписка") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Добавить сервер или подписку", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = subName,
+                    onValueChange = { subName = it },
+                    label = { Text("Название подписки") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    label = { Text("Ссылка https://... или vless:// / vmess:// / trojan://") },
+                    minLines = 4,
+                    maxLines = 6,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorText != null) {
+                    Text(text = errorText, color = CrimsonCutoff, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(inputText, subName) },
+                enabled = !isImporting
+            ) {
+                if (isImporting) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                } else {
+                    Text("Добавить")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Отмена")
+            }
+        }
+    )
+}

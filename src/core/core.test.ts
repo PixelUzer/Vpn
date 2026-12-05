@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createZipArchive } from './zipBuilder';
 import {
   generateLargeSubscription,
   parseProxyUri,
@@ -216,4 +219,66 @@ test('failoverEngine: keeps healthy node, auto-switches on Telegram/Google failu
   // Ensure selectNextWorkingServer returns null when all excluded
   const none = selectNextWorkingServer(servers, new Set(servers.map((s) => s.id)), 'lowest-ping', 0);
   assert.equal(none, null);
+});
+
+test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real Android 16 + GitHub Actions APK files exist', () => {
+  const zip = createZipArchive([
+    { path: '.github/workflows/build-android-apk.yml', content: 'name: Build APK\n' },
+    { path: 'android-app/settings.gradle.kts', content: 'rootProject.name = "v2RayTunRuFlow"\n' },
+  ]);
+  // Check PKZIP local header signature (PK\x03\x04) and EOCD signature (PK\x05\x06)
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  const eocdOffset = zip.length - 22;
+  assert.equal(zip.readUInt32LE(eocdOffset), 0x06054b50);
+  assert.equal(zip.readUInt16LE(eocdOffset + 10), 2);
+
+  const root = process.cwd();
+  const workflowPath = path.join(root, '.github/workflows/build-android-apk.yml');
+  const appGradlePath = path.join(root, 'android-app/app/build.gradle.kts');
+  const manifestPath = path.join(root, 'android-app/app/src/main/AndroidManifest.xml');
+  const appClassPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/RuFlowApplication.kt');
+  const diagLoggerPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/DiagnosticLogger.kt');
+  const xrayBridgePath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/XrayCoreBridge.kt');
+  const vpnServicePath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/RuFlowVpnService.kt');
+  const mainScreenPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/ui/MainScreen.kt');
+  const themePath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/ui/theme/Theme.kt');
+
+  for (const filePath of [
+    workflowPath,
+    appGradlePath,
+    manifestPath,
+    appClassPath,
+    diagLoggerPath,
+    xrayBridgePath,
+    vpnServicePath,
+    mainScreenPath,
+    themePath,
+  ]) {
+    assert.ok(fs.existsSync(filePath), `Missing required native Android file: ${filePath}`);
+  }
+
+  const gradleContent = fs.readFileSync(appGradlePath, 'utf8');
+  assert.match(gradleContent, /compileSdk = 36/);
+  assert.match(gradleContent, /targetSdk = 36/);
+  assert.match(gradleContent, /useLegacyPackaging = false/);
+
+  const manifestContent = fs.readFileSync(manifestPath, 'utf8');
+  assert.match(manifestContent, /android:name="\.RuFlowApplication"/);
+  assert.match(manifestContent, /androidx\.core\.content\.FileProvider/);
+
+  const diagContent = fs.readFileSync(diagLoggerPath, 'utf8');
+  assert.match(diagContent, /setDefaultUncaughtExceptionHandler/);
+  assert.match(diagContent, /buildShareableReport/);
+
+  const themeContent = fs.readFileSync(themePath, 'utf8');
+  assert.match(themeContent, /dynamicDarkColorScheme/);
+  assert.match(themeContent, /0xFF000000/);
+
+  const workflowContent = fs.readFileSync(workflowPath, 'utf8');
+  assert.match(workflowContent, /platforms;android-36/);
+  assert.match(workflowContent, /AndroidLibXrayLite\/releases\/latest\/download\/libv2ray\.aar/);
+  assert.match(workflowContent, /geoip\.dat/);
+  assert.match(workflowContent, /geosite\.dat/);
+  assert.match(workflowContent, /gradle assembleRelease assembleDebug/);
+  assert.match(workflowContent, /v2rayNG-RuFlow-android16\.apk/);
 });

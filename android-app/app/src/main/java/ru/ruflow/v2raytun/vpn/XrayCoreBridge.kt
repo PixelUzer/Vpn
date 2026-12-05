@@ -1,0 +1,241 @@
+package ru.ruflow.v2raytun.vpn
+
+import android.content.Context
+import android.os.Build
+import ru.ruflow.v2raytun.core.DiagnosticLogger
+import ru.ruflow.v2raytun.model.CoreSelfCheck
+import ru.ruflow.v2raytun.model.LogCategory
+import java.io.File
+import java.lang.reflect.Proxy
+
+/**
+ * Native v2rayNG-compatible Xray-core bridge powered by `2dust/AndroidLibXrayLite` (`libv2ray.aar`).
+ *
+ * Uses resilient reflection + dynamic CoreCallbackHandler proxy so the APK compiles reliably
+ * across all AndroidLibXrayLite releases while calling the real native Xray core at runtime:
+ * - Copies bundled geoip.dat & geosite.dat from APK assets to filesDir/xray-assets/
+ * - Calls Libv2ray.initCoreEnv(assetDir, "")
+ * - Instantiates CoreController via Libv2ray.newCoreController(callbackProxy)
+ * - Calls startLoop(configJson, tunFd) matching Int or Long signature
+ * - Exposes measureDelay(url) through the live Xray tunnel
+ * - Logs every step, method signature, status callback, and error stacktrace to DiagnosticLogger
+ */
+object XrayCoreBridge {
+
+    private var activeController: Any? = null
+    private var coreEnvInitialized = false
+    private var lastConfigJson: String? = null
+
+    fun getLastConfigJson(): String? = lastConfigJson
+
+    fun ensureGeoAssets(context: Context): Pair<Boolean, Boolean> {
+        val assetDir = File(context.filesDir, "xray-assets").apply { mkdirs() }
+        val geoipOk = copyAssetIfMissing(context, "geoip.dat", File(assetDir, "geoip.dat"))
+        val geositeOk = copyAssetIfMissing(context, "geosite.dat", File(assetDir, "geosite.dat"))
+        return geoipOk to geositeOk
+    }
+
+    private fun copyAssetIfMissing(context: Context, assetName: String, target: File): Boolean {
+        if (target.exists() && target.length() > 1024) return true
+        return runCatching {
+            context.assets.open(assetName).use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            DiagnosticLogger.info(
+                LogCategory.CORE,
+                "Распакован $assetName (${target.length() / 1024} КБ) в ${target.absolutePath}"
+            )
+            true
+        }.getOrElse { err ->
+            DiagnosticLogger.warn(
+                LogCategory.CORE,
+                "Файл $assetName отсутствует в APK assets (${err.javaClass.simpleName}: ${err.message}). Маршрутизация продолжит работать по доменным правилам."
+            )
+            false
+        }
+    }
+
+    fun runSelfCheck(context: Context): CoreSelfCheck {
+        val (geoipReady, geositeReady) = ensureGeoAssets(context)
+        val libClass = runCatching { Class.forName("libv2ray.Libv2ray") }.getOrNull()
+        val versionStr = if (libClass != null) {
+            runCatching {
+                val method = libClass.methods.firstOrNull {
+                    it.name == "checkVersionX" && it.parameterCount == 0
+                }
+                (method?.invoke(null) as? String)?.ifBlank { "libv2ray.aar загружен" }
+                    ?: "libv2ray.aar загружен"
+            }.getOrDefault("libv2ray.aar загружен")
+        } else {
+            "Не найден (нет libv2ray.aar в app/libs/)"
+        }
+
+        return CoreSelfCheck(
+            androidVersion = Build.VERSION.RELEASE ?: "16",
+            apiLevel = Build.VERSION.SDK_INT,
+            supportedAbis = Build.SUPPORTED_ABIS.joinToString(", "),
+            libv2rayPresent = libClass != null,
+            libv2rayVersion = versionStr,
+            geoipReady = geoipReady,
+            geositeReady = geositeReady,
+            lastCrashTimestamp = DiagnosticLogger.lastCrashTime.value
+        )
+    }
+
+    fun saveAndStartCore(context: Context, configJson: String, tunFd: Int): Boolean {
+        lastConfigJson = configJson
+        val configFile = File(context.filesDir, "xray-config.json")
+        runCatching { configFile.writeText(configJson) }
+            .onFailure { err ->
+                DiagnosticLogger.error(LogCategory.CORE, "Не удалось записать xray-config.json", err)
+            }
+
+        ensureGeoAssets(context)
+        val assetDir = File(context.filesDir, "xray-assets").absolutePath
+
+        return runCatching {
+            val libClass = Class.forName("libv2ray.Libv2ray")
+            val callbackInterface = Class.forName("libv2ray.CoreCallbackHandler")
+
+            if (!coreEnvInitialized) {
+                val initMethod = libClass.methods.firstOrNull {
+                    it.name == "initCoreEnv" && it.parameterCount == 2
+                }
+                if (initMethod != null) {
+                    initMethod.invoke(null, assetDir, "")
+                    coreEnvInitialized = true
+                    DiagnosticLogger.info(LogCategory.CORE, "Libv2ray.initCoreEnv OK (assets=$assetDir)")
+                } else {
+                    DiagnosticLogger.warn(LogCategory.CORE, "Метод Libv2ray.initCoreEnv(2 args) не найден — продолжаю без initCoreEnv")
+                }
+            }
+
+            stopCore()
+
+            val callbackProxy = Proxy.newProxyInstance(
+                callbackInterface.classLoader,
+                arrayOf(callbackInterface)
+            ) { _, method, args ->
+                when (method.name) {
+                    "startup" -> {
+                        DiagnosticLogger.info(LogCategory.CORE, "Xray CoreCallbackHandler.startup()")
+                        zeroReturnFor(method.returnType)
+                    }
+                    "shutdown" -> {
+                        DiagnosticLogger.warn(LogCategory.CORE, "Xray CoreCallbackHandler.shutdown()")
+                        zeroReturnFor(method.returnType)
+                    }
+                    "onEmitStatus" -> {
+                        val code = args?.getOrNull(0)
+                        val msg = args?.getOrNull(1)?.toString().orEmpty()
+                        if (msg.isNotBlank()) {
+                            DiagnosticLogger.info(LogCategory.CORE, "Xray status($code): $msg")
+                        }
+                        zeroReturnFor(method.returnType)
+                    }
+                    else -> zeroReturnFor(method.returnType)
+                }
+            }
+
+            val newControllerMethod = libClass.methods.firstOrNull {
+                it.name == "newCoreController" && it.parameterCount == 1
+            } ?: error("Метод Libv2ray.newCoreController(CoreCallbackHandler) не найден")
+
+            val controller = newControllerMethod.invoke(null, callbackProxy)
+                ?: error("Libv2ray.newCoreController вернул null")
+            activeController = controller
+
+            val startLoop2 = controller.javaClass.methods.firstOrNull {
+                it.name == "startLoop" && it.parameterCount == 2
+            }
+            val startLoop1 = controller.javaClass.methods.firstOrNull {
+                it.name == "startLoop" && it.parameterCount == 1
+            }
+
+            when {
+                startLoop2 != null -> {
+                    val secondParam = startLoop2.parameterTypes[1]
+                    val fdArg: Any = if (secondParam == Long::class.javaPrimitiveType || secondParam == Long::class.javaObjectType) {
+                        tunFd.toLong()
+                    } else {
+                        tunFd
+                    }
+                    startLoop2.invoke(controller, configJson, fdArg)
+                    DiagnosticLogger.info(
+                        LogCategory.CORE,
+                        "Xray core запущен через startLoop(config, tunFd=$tunFd) [${secondParam.simpleName}]"
+                    )
+                }
+                startLoop1 != null -> {
+                    startLoop1.invoke(controller, configJson)
+                    DiagnosticLogger.info(
+                        LogCategory.CORE,
+                        "Xray core запущен через startLoop(config) [SOCKS5 127.0.0.1:10808]"
+                    )
+                }
+                else -> {
+                    val available = controller.javaClass.methods.joinToString(", ") {
+                        "${it.name}(${it.parameterTypes.joinToString(",") { p -> p.simpleName }})"
+                    }
+                    error("Не найден метод startLoop у CoreController. Доступные методы: $available")
+                }
+            }
+            true
+        }.getOrElse { err ->
+            val rootCause = err.cause ?: err
+            DiagnosticLogger.error(
+                LogCategory.CORE,
+                "Ошибка запуска Xray core (libv2ray.aar): ${rootCause.javaClass.simpleName}: ${rootCause.message}",
+                rootCause
+            )
+            false
+        }
+    }
+
+    fun measureRealDelay(testUrl: String = "https://www.google.com/generate_204"): Long? {
+        val controller = activeController ?: return null
+        return runCatching {
+            val method = controller.javaClass.methods.firstOrNull {
+                it.name == "measureDelay" && it.parameterCount == 1
+            } ?: return null
+            val res = method.invoke(controller, testUrl)
+            when (res) {
+                is Long -> if (res > 0) res else null
+                is Int -> if (res > 0) res.toLong() else null
+                else -> null
+            }
+        }.onFailure { err ->
+            val cause = err.cause ?: err
+            DiagnosticLogger.warn(
+                LogCategory.CORE,
+                "measureDelay($testUrl) вернул ошибку: ${cause.javaClass.simpleName}: ${cause.message}"
+            )
+        }.getOrNull()
+    }
+
+    fun stopCore() {
+        val controller = activeController ?: return
+        activeController = null
+        runCatching {
+            val stopMethod = controller.javaClass.methods.firstOrNull {
+                it.name == "stopLoop" && it.parameterCount == 0
+            }
+            stopMethod?.invoke(controller)
+            DiagnosticLogger.info(LogCategory.CORE, "Xray core остановлен (stopLoop)")
+        }.onFailure { err ->
+            val cause = err.cause ?: err
+            DiagnosticLogger.error(
+                LogCategory.CORE,
+                "Ошибка остановки Xray core: ${cause.javaClass.simpleName}: ${cause.message}",
+                cause
+            )
+        }
+    }
+
+    private fun zeroReturnFor(returnType: Class<*>): Any? = when (returnType) {
+        Long::class.javaPrimitiveType, Long::class.javaObjectType -> 0L
+        Int::class.javaPrimitiveType, Int::class.javaObjectType -> 0
+        Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> false
+        else -> null
+    }
+}

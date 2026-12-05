@@ -1,0 +1,125 @@
+package ru.ruflow.v2raytun.model
+
+import androidx.compose.runtime.Immutable
+
+enum class VpnProtocol(val label: String) {
+    VLESS("VLESS"),
+    VMESS("VMess"),
+    TROJAN("Trojan"),
+    SHADOWSOCKS("Shadowsocks"),
+    HYSTERIA2("Hysteria2"),
+    AMNEZIA_WG("AmneziaWG")
+}
+
+enum class ServerStatus {
+    UNTESTED,
+    HEALTHY,
+    FAILED
+}
+
+enum class ConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    SWITCHING,
+    FAILED_CUTOFF
+}
+
+enum class ThemeMode(val label: String) {
+    LIGHT("Светлая"),
+    DARK("Тёмная"),
+    AMOLED("AMOLED")
+}
+
+enum class LogSeverity(val tag: String) {
+    DEBUG("DEBUG"),
+    INFO("INFO"),
+    WARN("WARN"),
+    ERROR("ERROR"),
+    CRASH("CRASH")
+}
+
+enum class LogCategory(val label: String) {
+    SYSTEM("Система"),
+    CORE("Xray Core"),
+    VPN("VPN"),
+    WATCHDOG("Watchdog"),
+    IMPORT("Подписки"),
+    PING("Пинг"),
+    BYPASS("Обход РФ")
+}
+
+@Immutable
+data class DiagnosticLogRecord(
+    val id: String,
+    val timestamp: String,
+    val severity: LogSeverity,
+    val category: LogCategory,
+    val message: String,
+    val stackTrace: String? = null
+)
+
+@Immutable
+data class CoreSelfCheck(
+    val androidVersion: String,
+    val apiLevel: Int,
+    val supportedAbis: String,
+    val libv2rayPresent: Boolean,
+    val libv2rayVersion: String,
+    val geoipReady: Boolean,
+    val geositeReady: Boolean,
+    val lastCrashTimestamp: String?
+)
+
+@Immutable
+data class VpnServer(
+    val id: String,
+    val name: String,
+    val protocol: VpnProtocol,
+    val host: String,
+    val port: Int,
+    val rawUri: String,
+    val subscriptionName: String = "Основная подписка",
+    val latencyMs: Int? = null,
+    val status: ServerStatus = ServerStatus.UNTESTED,
+    val telegramOk: Boolean? = null,
+    val googleOk: Boolean? = null
+)
+
+@Immutable
+data class RussianApp(
+    val packageName: String,
+    val appName: String,
+    val category: String,
+    val reason: String,
+    val bypassVpn: Boolean = true,
+    val isInstalled: Boolean = true
+)
+
+@Immutable
+data class RuDomainRule(
+    val id: String,
+    val pattern: String,
+    val type: String, // "tld" | "domain" | "geosite" | "geoip"
+    val description: String,
+    val enabled: Boolean = true
+)
+
+@Immutable
+data class WatchdogSettings(
+    val enabled: Boolean = true,
+    val checkTelegram: Boolean = true,
+    val checkGoogle: Boolean = true,
+    val intervalSec: Int = 15,
+    val failureThreshold: Int = 2,
+    val timeoutMs: Int = 2500,
+    val autoDisconnectWhenEmpty: Boolean = true
+)
+
+@Immutable
+data class WatchdogLogEntry(
+    val id: String,
+    val timestamp: String,
+    val level: String, // "info" | "success" | "warning" | "error"
+    val message: String
+)

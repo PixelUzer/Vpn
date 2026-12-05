@@ -1,0 +1,378 @@
+package ru.ruflow.v2raytun.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import ru.ruflow.v2raytun.core.DiagnosticLogger
+import ru.ruflow.v2raytun.core.RuBypassEngine
+import ru.ruflow.v2raytun.core.ServerPinger
+import ru.ruflow.v2raytun.core.SubscriptionParser
+import ru.ruflow.v2raytun.model.ConnectionState
+import ru.ruflow.v2raytun.model.CoreSelfCheck
+import ru.ruflow.v2raytun.model.DiagnosticLogRecord
+import ru.ruflow.v2raytun.model.LogCategory
+import ru.ruflow.v2raytun.model.RuDomainRule
+import ru.ruflow.v2raytun.model.RussianApp
+import ru.ruflow.v2raytun.model.ServerStatus
+import ru.ruflow.v2raytun.model.ThemeMode
+import ru.ruflow.v2raytun.model.VpnServer
+import ru.ruflow.v2raytun.model.WatchdogLogEntry
+import ru.ruflow.v2raytun.model.WatchdogSettings
+import ru.ruflow.v2raytun.vpn.RuFlowVpnService
+import ru.ruflow.v2raytun.vpn.VpnRuntimeState
+import ru.ruflow.v2raytun.vpn.XrayCoreBridge
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val prefs = application.getSharedPreferences("ruflow_ui_prefs", Context.MODE_PRIVATE)
+
+    val connectionState: StateFlow<ConnectionState> = VpnRuntimeState.connectionState
+    val activeServer: StateFlow<VpnServer?> = VpnRuntimeState.activeServer
+    val cutoffMessage: StateFlow<String?> = VpnRuntimeState.cutoffMessage
+    val watchdogLogs: StateFlow<List<WatchdogLogEntry>> = VpnRuntimeState.logs
+    val diagnosticRecords: StateFlow<List<DiagnosticLogRecord>> = DiagnosticLogger.records
+
+    private val _themeMode = MutableStateFlow(loadThemeMode())
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    private val _dynamicColor = MutableStateFlow(prefs.getBoolean("dynamic_color", false))
+    val dynamicColor: StateFlow<Boolean> = _dynamicColor.asStateFlow()
+
+    private val _selfCheck = MutableStateFlow<CoreSelfCheck?>(null)
+    val selfCheck: StateFlow<CoreSelfCheck?> = _selfCheck.asStateFlow()
+
+    private val _servers = MutableStateFlow<List<VpnServer>>(emptyList())
+    val servers: StateFlow<List<VpnServer>> = _servers.asStateFlow()
+
+    private val _russianApps = MutableStateFlow<List<RussianApp>>(emptyList())
+    val russianApps: StateFlow<List<RussianApp>> = _russianApps.asStateFlow()
+
+    private val _domainRules = MutableStateFlow(RuBypassEngine.defaultDomainRules)
+    val domainRules: StateFlow<List<RuDomainRule>> = _domainRules.asStateFlow()
+
+    private val _watchdogSettings = MutableStateFlow(WatchdogSettings())
+    val watchdogSettings: StateFlow<WatchdogSettings> = _watchdogSettings.asStateFlow()
+
+    private val _isPinging = MutableStateFlow(false)
+    val isPinging: StateFlow<Boolean> = _isPinging.asStateFlow()
+
+    private val _pingSummary = MutableStateFlow<String?>(null)
+    val pingSummary: StateFlow<String?> = _pingSummary.asStateFlow()
+
+    private val _importStatus = MutableStateFlow<String?>(null)
+    val importStatus: StateFlow<String?> = _importStatus.asStateFlow()
+
+    private val _isImporting = MutableStateFlow(false)
+    val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    init {
+        DiagnosticLogger.init(application)
+        val loadedServers = SubscriptionParser.loadServers(application)
+        _servers.value = loadedServers
+        VpnRuntimeState.serverPool = loadedServers
+        if (VpnRuntimeState.activeServer.value == null && loadedServers.isNotEmpty()) {
+            VpnRuntimeState.setActiveServer(loadedServers.first())
+        }
+        refreshSelfCheck()
+        rescanRussianApps()
+        syncRuntimeConfig()
+    }
+
+    private fun loadThemeMode(): ThemeMode {
+        val name = prefs.getString("theme_mode", ThemeMode.AMOLED.name) ?: ThemeMode.AMOLED.name
+        return runCatching { ThemeMode.valueOf(name) }.getOrDefault(ThemeMode.AMOLED)
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        _themeMode.value = mode
+        prefs.edit().putString("theme_mode", mode.name).apply()
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        _dynamicColor.value = enabled
+        prefs.edit().putBoolean("dynamic_color", enabled).apply()
+    }
+
+    fun refreshSelfCheck() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = XrayCoreBridge.runSelfCheck(getApplication())
+            _selfCheck.value = result
+            DiagnosticLogger.info(
+                LogCategory.SYSTEM,
+                "Self-check: API ${result.apiLevel}, libv2ray=${result.libv2rayPresent} (${result.libv2rayVersion}), geoip=${result.geoipReady}, geosite=${result.geositeReady}"
+            )
+        }
+    }
+
+    fun copyDiagnosticReport(): Boolean {
+        val ctx = getApplication<Application>()
+        val check = _selfCheck.value ?: XrayCoreBridge.runSelfCheck(ctx)
+        val report = DiagnosticLogger.buildShareableReport(
+            context = ctx,
+            selfCheck = check,
+            activeConfigPreview = XrayCoreBridge.getLastConfigJson()
+        )
+        return runCatching {
+            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("v2rayNG RuFlow Diagnostic Report", report))
+            true
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.SYSTEM, "Не удалось скопировать отчёт в буфер", err)
+        }.getOrDefault(false)
+    }
+
+    fun shareDiagnosticLogFile(activityContext: Context) {
+        val ctx = getApplication<Application>()
+        val file = DiagnosticLogger.getLogFile()
+        val check = _selfCheck.value ?: XrayCoreBridge.runSelfCheck(ctx)
+        val reportText = DiagnosticLogger.buildShareableReport(
+            context = ctx,
+            selfCheck = check,
+            activeConfigPreview = XrayCoreBridge.getLastConfigJson()
+        )
+
+        runCatching {
+            if (file != null && file.exists()) {
+                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "v2rayNG RuFlow — отчёт об ошибках")
+                    putExtra(Intent.EXTRA_TEXT, reportText)
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                activityContext.startActivity(Intent.createChooser(sendIntent, "Отправить лог диагностики"))
+            } else {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "v2rayNG RuFlow — отчёт об ошибках")
+                    putExtra(Intent.EXTRA_TEXT, reportText)
+                }
+                activityContext.startActivity(Intent.createChooser(sendIntent, "Отправить лог диагностики"))
+            }
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.SYSTEM, "Ошибка отправки файла логов", err)
+        }
+    }
+
+    fun clearDiagnosticLogs() {
+        DiagnosticLogger.clearLogs()
+        VpnRuntimeState.clearLogs()
+        refreshSelfCheck()
+    }
+
+    fun rescanRussianApps() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val scanned = RuBypassEngine.scanInstalledRussianApps(getApplication())
+            _russianApps.value = scanned
+            val installedCount = scanned.count { it.isInstalled }
+            DiagnosticLogger.info(
+                LogCategory.BYPASS,
+                "Скан приложений РФ: найдено $installedCount установленных, всего правил ${scanned.size}"
+            )
+            syncRuntimeConfig()
+        }
+    }
+
+    fun toggleRussianAppBypass(packageName: String) {
+        _russianApps.value = _russianApps.value.map {
+            if (it.packageName == packageName) it.copy(bypassVpn = !it.bypassVpn) else it
+        }
+        syncRuntimeConfig()
+    }
+
+    fun toggleDomainRule(ruleId: String) {
+        _domainRules.value = _domainRules.value.map {
+            if (it.id == ruleId) it.copy(enabled = !it.enabled) else it
+        }
+        syncRuntimeConfig()
+    }
+
+    fun addCustomDomainRule(domain: String) {
+        val clean = domain.trim().lowercase()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+        if (clean.isEmpty()) return
+        val newRule = RuDomainRule(
+            id = "custom-$clean",
+            pattern = clean,
+            type = if (clean.startsWith(".")) "tld" else "domain",
+            description = "Пользовательское правило обхода РФ",
+            enabled = true
+        )
+        _domainRules.value = listOf(newRule) + _domainRules.value
+        syncRuntimeConfig()
+    }
+
+    fun updateWatchdogSettings(settings: WatchdogSettings) {
+        _watchdogSettings.value = settings
+        syncRuntimeConfig()
+    }
+
+    fun selectServer(server: VpnServer) {
+        VpnRuntimeState.setActiveServer(server)
+        VpnRuntimeState.setCutoffMessage(null)
+        DiagnosticLogger.info(LogCategory.VPN, "Выбран профиль «${server.name}» (${server.protocol.label})")
+        if (connectionState.value == ConnectionState.CONNECTED) {
+            startVpnService()
+        }
+    }
+
+    fun deleteServer(serverId: String) {
+        val updated = _servers.value.filterNot { it.id == serverId }
+        _servers.value = updated
+        VpnRuntimeState.serverPool = updated
+        SubscriptionParser.saveServers(getApplication(), updated)
+        if (VpnRuntimeState.activeServer.value?.id == serverId) {
+            VpnRuntimeState.setActiveServer(updated.firstOrNull())
+        }
+    }
+
+    fun startVpnService() {
+        syncRuntimeConfig()
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, RuFlowVpnService::class.java).apply {
+            action = RuFlowVpnService.ACTION_START
+        }
+        runCatching {
+            ContextCompat.startForegroundService(ctx, intent)
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.VPN, "Не удалось запустить RuFlowVpnService: ${err.message}", err)
+        }
+    }
+
+    fun stopVpnService() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, RuFlowVpnService::class.java).apply {
+            action = RuFlowVpnService.ACTION_STOP
+        }
+        runCatching {
+            ctx.startService(intent)
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.VPN, "Ошибка остановки RuFlowVpnService: ${err.message}", err)
+        }
+    }
+
+    fun triggerManualFailoverTest() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, RuFlowVpnService::class.java).apply {
+            action = RuFlowVpnService.ACTION_SWITCH_NEXT
+        }
+        runCatching { ctx.startService(intent) }
+    }
+
+    fun dismissCutoffBanner() {
+        VpnRuntimeState.setCutoffMessage(null)
+    }
+
+    fun pingAllServers() {
+        if (_isPinging.value || _servers.value.isEmpty()) return
+        viewModelScope.launch {
+            _isPinging.value = true
+            _pingSummary.value = "Проверяю пинг ${_servers.value.size} серверов..."
+            DiagnosticLogger.info(LogCategory.PING, "Старт параллельного TCP-пинга ${_servers.value.size} серверов")
+            val tested = ServerPinger.pingAllServers(
+                servers = _servers.value,
+                timeoutMs = _watchdogSettings.value.timeoutMs,
+                maxConcurrency = 24
+            ).sortedWith(
+                compareBy<VpnServer> { it.status == ServerStatus.FAILED }
+                    .thenBy { it.latencyMs ?: Int.MAX_VALUE }
+            )
+            _servers.value = tested
+            VpnRuntimeState.serverPool = tested
+            SubscriptionParser.saveServers(getApplication(), tested)
+
+            val healthy = tested.filter { it.status == ServerStatus.HEALTHY }
+            val best = healthy.firstOrNull()?.latencyMs
+            val summary = if (healthy.isNotEmpty()) {
+                "Рабочих: ${healthy.size} из ${tested.size} · лучший ${best ?: "—"} мс"
+            } else {
+                "Проверено ${tested.size} · рабочие серверы не найдены"
+            }
+            _pingSummary.value = summary
+            DiagnosticLogger.info(LogCategory.PING, summary)
+
+            if (VpnRuntimeState.activeServer.value == null && healthy.isNotEmpty()) {
+                VpnRuntimeState.setActiveServer(healthy.first())
+            }
+            _isPinging.value = false
+        }
+    }
+
+    fun importFromUrlOrText(input: String, subName: String, onDone: () -> Unit) {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) {
+            _importStatus.value = "Вставьте ссылку на подписку или конфиг (vless://, vmess://, trojan://, ss://)"
+            return
+        }
+        viewModelScope.launch {
+            _isImporting.value = true
+            _importStatus.value = null
+            val payloadResult = if (
+                (trimmed.startsWith("http://") || trimmed.startsWith("https://")) &&
+                !trimmed.contains("\n")
+            ) {
+                SubscriptionParser.fetchSubscriptionUrl(trimmed)
+            } else {
+                Result.success(trimmed)
+            }
+
+            payloadResult.onSuccess { rawPayload ->
+                val parsed = SubscriptionParser.parseSubscriptionPayload(
+                    rawPayload,
+                    subName.trim().ifEmpty { "Подписка" }
+                )
+                if (parsed.isEmpty()) {
+                    val msg = "Не найдено поддерживаемых конфигов (vless/vmess/trojan/ss/hysteria2/awg)"
+                    _importStatus.value = msg
+                    DiagnosticLogger.warn(LogCategory.IMPORT, msg)
+                } else {
+                    val merged = parsed + _servers.value
+                    _servers.value = merged
+                    VpnRuntimeState.serverPool = merged
+                    SubscriptionParser.saveServers(getApplication(), merged)
+                    if (VpnRuntimeState.activeServer.value == null) {
+                        VpnRuntimeState.setActiveServer(parsed.first())
+                    }
+                    VpnRuntimeState.addLog(
+                        "success",
+                        "Добавлено ${parsed.size} серверов из «${subName.ifBlank { "Импорт" }}»."
+                    )
+                    _isImporting.value = false
+                    onDone()
+                    return@launch
+                }
+            }.onFailure { err ->
+                _importStatus.value = err.message ?: "Ошибка загрузки подписки"
+            }
+            _isImporting.value = false
+        }
+    }
+
+    fun clearImportStatus() {
+        _importStatus.value = null
+    }
+
+    private fun syncRuntimeConfig() {
+        VpnRuntimeState.serverPool = _servers.value
+        VpnRuntimeState.bypassedPackages = _russianApps.value
+            .filter { it.bypassVpn }
+            .map { it.packageName }
+            .toSet()
+        VpnRuntimeState.domainRules = _domainRules.value
+        VpnRuntimeState.watchdogSettings = _watchdogSettings.value
+    }
+}

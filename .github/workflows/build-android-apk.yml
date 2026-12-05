@@ -1,0 +1,135 @@
+name: Build v2rayNG RuFlow APK (Android 16)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    paths:
+      - 'android-app/**'
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Сборка v2rayNG RuFlow (Android 16 · API 36 · Material 3 AMOLED)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android 16 (API 36) SDK & accept licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Download open-source Xray Core (2dust/AndroidLibXrayLite libv2ray.aar)
+        run: |
+          mkdir -p android-app/app/libs
+          curl -fL --retry 3 --retry-delay 3 \
+            -o android-app/app/libs/libv2ray.aar \
+            "https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar"
+          ls -lh android-app/app/libs/libv2ray.aar
+
+      - name: Download geoip.dat & geosite.dat for Russian bypass routing
+        run: |
+          mkdir -p android-app/app/src/main/assets
+          curl -fL --retry 3 --retry-delay 3 \
+            -o android-app/app/src/main/assets/geoip.dat \
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
+          curl -fL --retry 3 --retry-delay 3 \
+            -o android-app/app/src/main/assets/geosite.dat \
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
+          ls -lh android-app/app/src/main/assets/
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          validate-wrappers: false
+
+      - name: Prepare Android release signing keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RUFLOW_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.RUFLOW_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RUFLOW_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RUFLOW_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/ruflow-release.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "store_password=$KEYSTORE_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "key_alias=${KEY_ALIAS:-ruflow}" >> "$GITHUB_OUTPUT"
+            echo "key_password=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias ruflow \
+              -storepass ruflow16amoled \
+              -keypass ruflow16amoled \
+              -dname "CN=v2rayNG RuFlow, OU=Android16, O=RuFlow, L=Moscow, C=RU"
+            echo "store_password=ruflow16amoled" >> "$GITHUB_OUTPUT"
+            echo "key_alias=ruflow" >> "$GITHUB_OUTPUT"
+            echo "key_password=ruflow16amoled" >> "$GITHUB_OUTPUT"
+          fi
+          echo "store_file=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build Signed Release & Debug APKs (Android 16 / API 36)
+        working-directory: android-app
+        run: |
+          gradle assembleRelease assembleDebug --stacktrace \
+            -PruflowStoreFile="${{ steps.keystore.outputs.store_file }}" \
+            -PruflowStorePassword="${{ steps.keystore.outputs.store_password }}" \
+            -PruflowKeyAlias="${{ steps.keystore.outputs.key_alias }}" \
+            -PruflowKeyPassword="${{ steps.keystore.outputs.key_password }}"
+
+      - name: Prepare APK artifacts
+        run: |
+          mkdir -p dist-apk
+          cp android-app/app/build/outputs/apk/release/app-release.apk dist-apk/v2rayNG-RuFlow-android16.apk
+          cp android-app/app/build/outputs/apk/debug/app-debug.apk dist-apk/v2rayNG-RuFlow-android16-debug.apk
+          ls -lh dist-apk/
+
+      - name: Upload APK to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2rayNG-RuFlow-android16-apk
+          path: dist-apk/*.apk
+          retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'android16-latest' }}
+          name: v2rayNG RuFlow (Android 16 · Material 3 AMOLED)
+          body: |
+            Автоматическая сборка нативного Android-клиента **v2rayNG RuFlow** на открытом ядре **`2dust/AndroidLibXrayLite` (`libv2ray.aar`)** под **Android 16 (API 36, 16 KB alignment)** в стиле **v2rayNG + Material 3 + True Dark AMOLED**.
+
+            ### Что внутри APK:
+            - Открытое ядро Xray (`libv2ray.aar` от `2dust/AndroidLibXrayLite`) + встроенные `geoip.dat` и `geosite.dat`
+            - Стиль v2rayNG с Material 3 (включая Dynamic Color) и True Dark AMOLED (`#000000`)
+            - Крупная кнопка Включить/Выключить VPN в центре с названием подключённого сервера прямо под ней, кнопка `+ Добавить` в правом верхнем углу, параллельный пинг и быстрый `LazyColumn` на 250–1000+ профилей
+            - Автообход российских приложений (`ru.*`, банки, Госуслуги, mos.ru, Авито, Ozon, WB, VK, Яндекс) и российских сайтов (`.ru`, `.рф`, `.su`, `.moscow`, `geosite:category-ru`, `geoip:ru`)
+            - Watchdog (Telegram + Google) с автопереключением и полным отключением VPN + уведомлением при отсутствии рабочих конфигов
+            - Встроенное логирование крашей и ошибок (`Диагностика и логи`) с копированием отчёта в 1 клик и экспортом файла логов
+          files: |
+            dist-apk/v2rayNG-RuFlow-android16.apk
+            dist-apk/v2rayNG-RuFlow-android16-debug.apk
+          make_latest: true
