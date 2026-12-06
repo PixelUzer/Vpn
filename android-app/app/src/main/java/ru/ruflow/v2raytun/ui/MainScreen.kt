@@ -3,6 +3,7 @@ package ru.ruflow.v2raytun.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -89,6 +91,7 @@ import ru.ruflow.v2raytun.core.RuBypassEngine
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
 import ru.ruflow.v2raytun.model.DiagnosticLogRecord
+import ru.ruflow.v2raytun.model.EmergencyFallbackPriority
 import ru.ruflow.v2raytun.model.InstalledAppInfo
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.LogSeverity
@@ -100,6 +103,7 @@ import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.model.WatchdogSettings
 import ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge
+import ru.ruflow.v2raytun.vpn.TgWsProxyBridge
 import ru.ruflow.v2raytun.ui.theme.AmberWarning
 import ru.ruflow.v2raytun.ui.theme.CrimsonCutoff
 import ru.ruflow.v2raytun.ui.theme.EmeraldConnected
@@ -536,11 +540,13 @@ private fun HomeServersTab(
                     )
                     if (activeServer != null) {
                         Spacer(modifier = Modifier.height(4.dp))
-                        val subtitleText = if (activeServer.protocol == VpnProtocol.BYEDPI) {
-                            "ByeDPI · Локальный обход DPI (без VPN-сервера)"
-                        } else {
-                            val pingText = activeServer.latencyMs?.let { "$it мс" } ?: "не проверен"
-                            "${activeServer.protocol.label} · ${activeServer.host} · $pingText"
+                        val subtitleText = when (activeServer.protocol) {
+                            VpnProtocol.BYEDPI -> "ByeDPI · Локальный обход DPI (без VPN-сервера)"
+                            VpnProtocol.TG_WS_PROXY -> "TG WS Proxy · Обход Telegram через WebSocket"
+                            else -> {
+                                val pingText = activeServer.latencyMs?.let { "$it мс" } ?: "не проверен"
+                                "${activeServer.protocol.label} · ${activeServer.host} · $pingText"
+                            }
                         }
                         Text(
                             text = subtitleText,
@@ -680,6 +686,8 @@ private fun V2RayNgServerCard(
     onDelete: () -> Unit
 ) {
     val isByeDpi = server.protocol == VpnProtocol.BYEDPI
+    val isTgWs = server.protocol == VpnProtocol.TG_WS_PROXY
+    val isEmergency = isByeDpi || isTgWs
     // Classic v2rayNG profile card with crisp Material 3 surface + left selection accent bar
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -688,7 +696,7 @@ private fun V2RayNgServerCard(
             width = if (isSelected) 1.5.dp else 1.dp,
             color = when {
                 isSelected -> EmeraldConnected
-                isByeDpi -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                isEmergency -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
                 else -> MaterialTheme.colorScheme.outlineVariant
             }
         ),
@@ -710,7 +718,7 @@ private fun V2RayNgServerCard(
                     .background(
                         when {
                             isSelected -> EmeraldConnected
-                            isByeDpi -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                            isEmergency -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
                             else -> Color.Transparent
                         }
                     )
@@ -732,13 +740,13 @@ private fun V2RayNgServerCard(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (isByeDpi) {
-                            "ByeDPI · Локальный обход DPI (без VPN · 0% в фоне)"
-                        } else {
-                            "${server.protocol.label} · ${server.host}:${server.port}"
+                        text = when {
+                            isByeDpi -> "ByeDPI · Локальный обход DPI (без VPN · 0% в фоне)"
+                            isTgWs -> "TG WS Proxy · Обход Telegram (tg-ws-proxy-rs · 0% в фоне)"
+                            else -> "${server.protocol.label} · ${server.host}:${server.port}"
                         },
                         fontSize = 12.sp,
-                        fontFamily = if (isByeDpi) FontFamily.Default else FontFamily.Monospace,
+                        fontFamily = if (isEmergency) FontFamily.Default else FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -749,14 +757,15 @@ private fun V2RayNgServerCard(
 
                 val latencyLabel = when {
                     server.status == ServerStatus.FAILED -> "Сбой"
-                    isByeDpi && server.latencyMs != null -> "${server.latencyMs} мс"
+                    isEmergency && server.latencyMs != null -> "${server.latencyMs} мс"
+                    isTgWs -> "ТГ-обход"
                     isByeDpi -> "Экстренный"
                     server.latencyMs != null -> "${server.latencyMs} мс"
                     else -> "—"
                 }
                 val latencyColor = when {
                     server.status == ServerStatus.FAILED -> CrimsonCutoff
-                    isByeDpi -> if (isSelected) EmeraldConnected else MaterialTheme.colorScheme.primary
+                    isEmergency -> if (isSelected) EmeraldConnected else MaterialTheme.colorScheme.primary
                     server.latencyMs != null && server.latencyMs < 120 -> EmeraldConnected
                     server.latencyMs != null -> AmberWarning
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -769,9 +778,9 @@ private fun V2RayNgServerCard(
                 } else {
                     Text(
                         text = latencyLabel,
-                        fontSize = if (isByeDpi && server.latencyMs == null && server.status != ServerStatus.FAILED) 11.sp else 13.sp,
+                        fontSize = if (isEmergency && server.latencyMs == null && server.status != ServerStatus.FAILED) 11.sp else 13.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = if (isByeDpi && server.latencyMs == null) FontFamily.Default else FontFamily.Monospace,
+                        fontFamily = if (isEmergency && server.latencyMs == null) FontFamily.Default else FontFamily.Monospace,
                         color = latencyColor
                     )
                 }
@@ -786,7 +795,7 @@ private fun V2RayNgServerCard(
                     )
                 }
 
-                if (!isByeDpi) {
+                if (!isEmergency) {
                     IconButton(onClick = onPingSingle, enabled = !isTesting, modifier = Modifier.size(34.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.Speed,
@@ -1149,7 +1158,7 @@ private fun WatchdogSettingsTab(
                         onCheckedChange = { onUpdateSettings(settings.copy(deprioritizeRussiaInFailover = it)) }
                     )
                     Text(
-                        text = "При автопереключении серверы РФ пробуются только как крайний вариант, если зарубежные недоступны. Порядок в основном списке после пинга не меняется.",
+                        text = "При автопереключении серверы РФ пробуются только как крайний вариант, если зарубежные недоступны. Порядок в основном списке после пинга не меняется. В фоне при выключенном экране Watchdog автоматически замедляется до 2–4 мин для экономии заряда.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1240,6 +1249,9 @@ private fun WatchdogSettingsTab(
             var byeDpiArgsInput by remember(settings.byeDpiCmdArgs) {
                 mutableStateOf(settings.byeDpiCmdArgs)
             }
+            var tgWsCfDomainInput by remember(settings.tgWsCustomCfDomain) {
+                mutableStateOf(settings.tgWsCustomCfDomain)
+            }
 
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1268,7 +1280,7 @@ private fun WatchdogSettingsTab(
                         }
                     )
                     Text(
-                        text = "По умолчанию экспериментальные модули скрыты и отключены.",
+                        text = "По умолчанию экспериментальные модули скрыты и отключены. В простое не запускаются и не расходуют заряд.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1283,7 +1295,7 @@ private fun WatchdogSettingsTab(
                             }
                         )
                         Text(
-                            text = "Интеграция ByeDPI / ByeByeDPI: позволяет открывать заблокированные ресурсы без рабочего VPN-конфига или подписки. Добавляется в список серверов всегда выше остальных с флагом 🇷🇺. В фоне при неактивности не запускается и не грузит систему; при автопереборе включается ТОЛЬКО если не работает ни один другой сервер. Если не отвечает и ByeDPI — VPN полностью отключается с уведомлением.",
+                            text = "Интеграция ByeDPI / ByeByeDPI: доступ к заблокированным ресурсам без рабочего VPN-конфига. Закрепляется выше всех серверов с флагом 🇷🇺, в фоне не грузит систему. Логи пишутся на вкладку «Логи» → ByeDPI.",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1338,6 +1350,85 @@ private fun WatchdogSettingsTab(
                                 }
                             }
                         }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SettingSwitchRow(
+                            title = "Обход Telegram без VPN (TG WS Proxy)",
+                            checked = settings.tgWsProxyEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings(settings.copy(tgWsProxyEnabled = enabled))
+                            }
+                        )
+                        Text(
+                            text = "На базе valnesfjord/tg-ws-proxy-rs: туннелирует трафик Telegram MTProto через WebSocket (wss://kws*.web.telegram.org/apiws) без VPN-конфигов, остальные сайты идут напрямую. Закрепляется вверху списка с флагом 🇷🇺, 0% нагрузки в фоне. Логи: «Логи» → TG WS.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (settings.tgWsProxyEnabled) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = tgWsCfDomainInput,
+                                    onValueChange = { tgWsCfDomainInput = it },
+                                    label = { Text("Cloudflare-домен (необяз.)", fontSize = 12.sp) },
+                                    placeholder = { Text("по умолч. web.telegram.org", fontSize = 12.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = {
+                                        val clean = tgWsCfDomainInput.trim()
+                                        tgWsCfDomainInput = clean
+                                        onUpdateSettings(settings.copy(tgWsCustomCfDomain = clean))
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("ОК")
+                                }
+                            }
+                            Text(
+                                text = "Локальный адрес при работе: ${TgWsProxyBridge.TG_WS_HOST}:${TgWsProxyBridge.TG_WS_PORT} (подхватывается автоматически через туннель, настройка в Telegram не требуется).",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (settings.byeDpiEmergencyEnabled && settings.tgWsProxyEnabled) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = "Автовыбор при сбое всех VPN-серверов:",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Выберите, что Watchdog запустит автоматически, если ни один VPN-сервер из подписки не ответил.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            EmergencyFallbackPriority.entries.chunked(2).forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    rowItems.forEach { priority ->
+                                        FilterChip(
+                                            selected = settings.emergencyFallbackPriority == priority,
+                                            onClick = {
+                                                onUpdateSettings(settings.copy(emergencyFallbackPriority = priority))
+                                            },
+                                            label = { Text(priority.label, fontSize = 12.sp, maxLines = 1) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1354,7 +1445,7 @@ private fun DiagnosticLogsTab(
     onShareLogs: () -> Unit,
     onClearLogs: () -> Unit
 ) {
-    var filterMode by remember { mutableStateOf("ALL") } // ALL | ERRORS | CORE | VPN
+    var filterMode by remember { mutableStateOf("ALL") } // ALL | ERRORS | CORE | VPN | BYEDPI | TG_WS
 
     val filtered = remember(records, filterMode) {
         when (filterMode) {
@@ -1363,6 +1454,8 @@ private fun DiagnosticLogsTab(
             }
             "CORE" -> records.filter { it.category == LogCategory.CORE }
             "VPN" -> records.filter { it.category == LogCategory.VPN || it.category == LogCategory.WATCHDOG }
+            "BYEDPI" -> records.filter { it.category == LogCategory.BYEDPI }
+            "TG_WS" -> records.filter { it.category == LogCategory.TG_WS }
             else -> records
         }
     }
@@ -1456,15 +1549,19 @@ private fun DiagnosticLogsTab(
             }
         }
 
-        // Filter Chips
+        // Filter Chips (scrollable horizontally for ByeDPI & TG WS categories)
         item(key = "log_filters") {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
                     "ALL" to "Все (${records.size})",
                     "ERRORS" to "Ошибки",
+                    "BYEDPI" to "ByeDPI",
+                    "TG_WS" to "TG WS",
                     "CORE" to "Xray",
                     "VPN" to "VPN"
                 ).forEach { (id, label) ->

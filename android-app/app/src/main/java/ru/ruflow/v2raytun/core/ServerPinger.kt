@@ -61,8 +61,8 @@ object ServerPinger {
             ) to "Нет подключения к интернету"
         }
 
-        if (server.protocol == VpnProtocol.BYEDPI) {
-            return@withContext server to "Локальный экстренный режим ByeDPI (запускается только при подключении)"
+        if (server.protocol == VpnProtocol.BYEDPI || server.protocol == VpnProtocol.TG_WS_PROXY) {
+            return@withContext server to "Локальный экстренный режим ${server.protocol.label} (запускается только при подключении)"
         }
 
         val testConfig = XrayConfigBuilder.buildDelayTestConfigJson(server)
@@ -139,7 +139,7 @@ object ServerPinger {
 
         servers.map { server ->
             async(Dispatchers.IO) {
-                if (server.protocol == VpnProtocol.BYEDPI) {
+                if (server.protocol == VpnProtocol.BYEDPI || server.protocol == VpnProtocol.TG_WS_PROXY) {
                     val checked = checkedCounter.incrementAndGet()
                     if (checked == total || checked % 5 == 0) {
                         onProgress(checked, total, healthyCounter.get())

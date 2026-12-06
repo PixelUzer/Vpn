@@ -60,6 +60,9 @@ object ByeDpiCoreBridge {
     @Volatile
     private var workerThread: Thread? = null
 
+    @Volatile
+    private var startedAtMs: Long = 0L
+
     fun isRunning(): Boolean = runningFlag.get()
 
     fun buildByeDpiServer(cmdArgs: String, existing: VpnServer? = null): VpnServer {
@@ -87,11 +90,11 @@ object ByeDpiCoreBridge {
         return try {
             System.loadLibrary("byedpi")
             nativeLibraryLoaded = true
-            DiagnosticLogger.info(LogCategory.CORE, "Нативное ядро ByeDPI (libbyedpi.so) успешно загружено")
+            DiagnosticLogger.info(LogCategory.BYEDPI, "Нативное ядро ByeDPI (libbyedpi.so) успешно загружено")
             true
         } catch (err: Throwable) {
             DiagnosticLogger.warn(
-                LogCategory.CORE,
+                LogCategory.BYEDPI,
                 "libbyedpi.so недоступна (${err.javaClass.simpleName}: ${err.message}) — будет использован встроенный Xray TLS-fragment fallback"
             )
             false
@@ -106,20 +109,21 @@ object ByeDpiCoreBridge {
     fun start(cmdArgs: String): Boolean {
         synchronized(lock) {
             stopLocked()
+            val t0 = System.currentTimeMillis()
             if (!ensureNativeLibraryLoaded()) {
                 return false
             }
 
             val argv = buildArgv(cmdArgs)
             DiagnosticLogger.info(
-                LogCategory.CORE,
+                LogCategory.BYEDPI,
                 "Запуск локального ByeDPI (ciadpi) на $BYEDPI_HOST:$BYEDPI_PORT · args=${argv.drop(1).joinToString(" ")}"
             )
 
             val (fd, binding) = createSocketWithFallback(argv)
             if (fd < 0 || binding == null) {
                 DiagnosticLogger.warn(
-                    LogCategory.CORE,
+                    LogCategory.BYEDPI,
                     "Не удалось инициализировать сокет ByeDPI (fd=$fd) — переключение на встроенный TLS-fragment fallback"
                 )
                 return false
@@ -127,6 +131,7 @@ object ByeDpiCoreBridge {
 
             activeFd = fd
             activeBinding = binding
+            startedAtMs = System.currentTimeMillis()
             runningFlag.set(true)
 
             val thread = Thread({
@@ -135,9 +140,9 @@ object ByeDpiCoreBridge {
                         NativeBinding.ROMANVHT -> romanProxy?.jniStartProxy(fd) ?: -1
                         NativeBinding.DOVECOTE -> dovecoteProxy?.jniStartProxy(fd) ?: -1
                     }
-                    DiagnosticLogger.info(LogCategory.CORE, "Цикл ByeDPI завершён (code=$code)")
+                    DiagnosticLogger.info(LogCategory.BYEDPI, "Цикл ByeDPI завершён (code=$code)")
                 } catch (err: Throwable) {
-                    DiagnosticLogger.warn(LogCategory.CORE, "Исключение в потоке ByeDPI: ${err.message}")
+                    DiagnosticLogger.warn(LogCategory.BYEDPI, "Исключение в потоке ByeDPI: ${err.message}", err)
                 } finally {
                     runningFlag.set(false)
                 }
@@ -150,16 +155,17 @@ object ByeDpiCoreBridge {
             val ready = waitForPortReady(BYEDPI_HOST, BYEDPI_PORT, timeoutMs = 1500L)
             if (!ready) {
                 DiagnosticLogger.warn(
-                    LogCategory.CORE,
+                    LogCategory.BYEDPI,
                     "ByeDPI не открыл SOCKS5 порт $BYEDPI_HOST:$BYEDPI_PORT за 1.5 сек — остановка"
                 )
                 stopLocked()
                 return false
             }
 
+            val startupMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
             DiagnosticLogger.info(
-                LogCategory.CORE,
-                "Локальный ByeDPI SOCKS5 активен на $BYEDPI_HOST:$BYEDPI_PORT (binding=$binding)"
+                LogCategory.BYEDPI,
+                "Локальный ByeDPI SOCKS5 активен на $BYEDPI_HOST:$BYEDPI_PORT (binding=$binding, старт ${startupMs} мс)"
             )
             return true
         }
@@ -188,10 +194,12 @@ object ByeDpiCoreBridge {
                     }
                 }
             }
-            DiagnosticLogger.info(LogCategory.CORE, "Локальный ByeDPI остановлен (0% нагрузки в фоне)")
+            val uptimeSec = if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L) else 0L
+            DiagnosticLogger.info(LogCategory.BYEDPI, "Локальный ByeDPI остановлен (0% в фоне · сессия ${uptimeSec}с)")
         }
         activeFd = -1
         activeBinding = null
+        startedAtMs = 0L
         runningFlag.set(false)
         workerThread?.interrupt()
         workerThread = null
@@ -206,7 +214,7 @@ object ByeDpiCoreBridge {
         } catch (_: UnsatisfiedLinkError) {
             // Try upstream namespace below
         } catch (err: Throwable) {
-            DiagnosticLogger.warn(LogCategory.CORE, "romanvht ByeDpiProxy ошибка: ${err.message}")
+            DiagnosticLogger.warn(LogCategory.BYEDPI, "romanvht ByeDpiProxy ошибка: ${err.message}", err)
         }
 
         // 2. Fallback to dovecoteescapee/ByeDPIAndroid symbol namespace
@@ -215,7 +223,7 @@ object ByeDpiCoreBridge {
             val fd = proxy.jniCreateSocketWithCommandLine(argv)
             if (fd >= 0) return fd to NativeBinding.DOVECOTE
         } catch (err: Throwable) {
-            DiagnosticLogger.warn(LogCategory.CORE, "dovecote ByeDpiProxy ошибка: ${err.message}")
+            DiagnosticLogger.warn(LogCategory.BYEDPI, "dovecote ByeDpiProxy ошибка: ${err.message}", err)
         }
 
         return -1 to null

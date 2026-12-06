@@ -36,6 +36,7 @@ import ru.ruflow.v2raytun.model.WatchdogSettings
 import ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge
 import ru.ruflow.v2raytun.vpn.QuickSettingsTileUpdater
 import ru.ruflow.v2raytun.vpn.RuFlowVpnService
+import ru.ruflow.v2raytun.vpn.TgWsProxyBridge
 import ru.ruflow.v2raytun.vpn.VpnRuntimeState
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
 
@@ -117,17 +118,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         list: List<VpnServer>,
         settings: WatchdogSettings = _watchdogSettings.value
     ): List<VpnServer> {
-        val existingByeDpi = list.firstOrNull {
-            it.protocol == VpnProtocol.BYEDPI || it.id == ByeDpiCoreBridge.BYEDPI_SERVER_ID
-        }
+        val pinnedEmergency = VpnRuntimeState.buildPinnedEmergencyServers(settings, list)
         val regular = list.filterNot {
-            it.protocol == VpnProtocol.BYEDPI || it.id == ByeDpiCoreBridge.BYEDPI_SERVER_ID
+            VpnRuntimeState.isEmergencyProtocol(it.protocol) ||
+                it.id == ByeDpiCoreBridge.BYEDPI_SERVER_ID ||
+                it.id == TgWsProxyBridge.TG_WS_SERVER_ID
         }
-        return if (settings.experimentalFeaturesEnabled && settings.byeDpiEmergencyEnabled) {
-            listOf(ByeDpiCoreBridge.buildByeDpiServer(settings.byeDpiCmdArgs, existingByeDpi)) + regular
-        } else {
-            regular
-        }
+        return pinnedEmergency + regular
     }
 
     private fun loadThemeMode(): ThemeMode {
@@ -299,10 +296,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prev = _watchdogSettings.value
         val sanitized = settings.copy(
             pauseDurationMinutes = settings.pauseDurationMinutes.coerceIn(1, 720),
-            byeDpiCmdArgs = settings.byeDpiCmdArgs.trim().ifBlank { ByeDpiCoreBridge.DEFAULT_ARGS }
+            byeDpiCmdArgs = settings.byeDpiCmdArgs.trim().ifBlank { ByeDpiCoreBridge.DEFAULT_ARGS },
+            tgWsCustomCfDomain = settings.tgWsCustomCfDomain.trim()
+                .lowercase()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .removePrefix("wss://")
+                .substringBefore("/")
+                .trim('.')
         )
         val wasByeDpiActive = prev.experimentalFeaturesEnabled && prev.byeDpiEmergencyEnabled
         val isByeDpiActive = sanitized.experimentalFeaturesEnabled && sanitized.byeDpiEmergencyEnabled
+        val wasTgWsActive = prev.experimentalFeaturesEnabled && prev.tgWsProxyEnabled
+        val isTgWsActive = sanitized.experimentalFeaturesEnabled && sanitized.tgWsProxyEnabled
 
         _watchdogSettings.value = sanitized
         SubscriptionParser.saveWatchdogSettings(getApplication(), sanitized)
@@ -312,38 +318,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnRuntimeState.serverPool = pinnedServers
 
         val currentActive = VpnRuntimeState.activeServer.value
-        if (!isByeDpiActive && currentActive?.protocol == VpnProtocol.BYEDPI) {
+        val activeDisabled = (currentActive?.protocol == VpnProtocol.BYEDPI && !isByeDpiActive) ||
+            (currentActive?.protocol == VpnProtocol.TG_WS_PROXY && !isTgWsActive)
+
+        if (activeDisabled) {
             val state = connectionState.value
             if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING || state == ConnectionState.SWITCHING) {
                 stopVpnService()
             }
-            val next = VpnRuntimeState.selectPreferredInitialServer(pinnedServers)
+            val next = VpnRuntimeState.selectPreferredInitialServer(pinnedServers, sanitized.deprioritizeRussiaInFailover)
             VpnRuntimeState.setActiveServer(next)
             SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
-        } else if (isByeDpiActive) {
-            if (currentActive == null) {
-                val next = VpnRuntimeState.selectPreferredInitialServer(pinnedServers)
-                VpnRuntimeState.setActiveServer(next)
-                SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
-            } else if (currentActive.protocol == VpnProtocol.BYEDPI && prev.byeDpiCmdArgs != sanitized.byeDpiCmdArgs) {
-                val updatedByeDpi = pinnedServers.firstOrNull { it.protocol == VpnProtocol.BYEDPI }
-                if (updatedByeDpi != null) {
-                    VpnRuntimeState.setActiveServer(updatedByeDpi)
-                    if (connectionState.value == ConnectionState.CONNECTED) {
-                        startVpnService()
-                    }
+        } else if (currentActive == null && pinnedServers.isNotEmpty()) {
+            val next = VpnRuntimeState.selectPreferredInitialServer(pinnedServers, sanitized.deprioritizeRussiaInFailover)
+            VpnRuntimeState.setActiveServer(next)
+            SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
+        } else if (
+            currentActive?.protocol == VpnProtocol.BYEDPI &&
+            isByeDpiActive &&
+            prev.byeDpiCmdArgs != sanitized.byeDpiCmdArgs
+        ) {
+            val updatedByeDpi = pinnedServers.firstOrNull { it.protocol == VpnProtocol.BYEDPI }
+            if (updatedByeDpi != null) {
+                VpnRuntimeState.setActiveServer(updatedByeDpi)
+                if (connectionState.value == ConnectionState.CONNECTED) {
+                    startVpnService()
+                }
+            }
+        } else if (
+            currentActive?.protocol == VpnProtocol.TG_WS_PROXY &&
+            isTgWsActive &&
+            prev.tgWsCustomCfDomain != sanitized.tgWsCustomCfDomain
+        ) {
+            val updatedTgWs = pinnedServers.firstOrNull { it.protocol == VpnProtocol.TG_WS_PROXY }
+            if (updatedTgWs != null) {
+                VpnRuntimeState.setActiveServer(updatedTgWs)
+                if (connectionState.value == ConnectionState.CONNECTED) {
+                    startVpnService()
                 }
             }
         }
 
         if (wasByeDpiActive != isByeDpiActive) {
             DiagnosticLogger.info(
-                LogCategory.VPN,
+                LogCategory.BYEDPI,
                 if (isByeDpiActive) {
-                    "Экстренный режим ByeDPI включён (закреплён выше всех серверов · 0% нагрузки в фоне)"
+                    "Экстренный режим ByeDPI включён (закреплён выше всех серверов · 0% в фоне)"
                 } else {
                     "Экстренный режим ByeDPI отключён"
                 }
+            )
+        }
+        if (wasTgWsActive != isTgWsActive) {
+            DiagnosticLogger.info(
+                LogCategory.TG_WS,
+                if (isTgWsActive) {
+                    "Экстренный обход Telegram (TG WS Proxy) включён (закреплён вверху · 0% в фоне)"
+                } else {
+                    "Экстренный обход Telegram (TG WS Proxy) отключён"
+                }
+            )
+        }
+        if (prev.emergencyFallbackPriority != sanitized.emergencyFallbackPriority) {
+            DiagnosticLogger.info(
+                LogCategory.WATCHDOG,
+                "Приоритет экстренного автовыбора при сбое VPN: ${sanitized.emergencyFallbackPriority.label}"
             )
         }
 
@@ -369,7 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteServer(serverId: String) {
-        if (serverId == ByeDpiCoreBridge.BYEDPI_SERVER_ID) return
+        if (serverId == ByeDpiCoreBridge.BYEDPI_SERVER_ID || serverId == TgWsProxyBridge.TG_WS_SERVER_ID) return
         val updated = applyByeDpiPinning(_servers.value.filterNot { it.id == serverId })
         _servers.value = updated
         VpnRuntimeState.serverPool = updated
@@ -439,8 +478,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pingSingleServer(server: VpnServer) {
-        if (server.protocol == VpnProtocol.BYEDPI) {
-            _pingSummary.value = "ByeDPI работает локально и не грузит фон; проверка выполняется при включении"
+        if (VpnRuntimeState.isEmergencyProtocol(server.protocol)) {
+            _pingSummary.value = "${server.protocol.label} работает локально и не грузит фон; проверка выполняется при включении"
             return
         }
         val ctx = getApplication<Application>()
@@ -476,9 +515,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (_servers.value.isEmpty()) return
 
-        val regularSnapshot = _servers.value.filter { it.protocol != VpnProtocol.BYEDPI }
+        val regularSnapshot = _servers.value.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
         if (regularSnapshot.isEmpty()) {
-            _pingSummary.value = "Нет обычных VPN-серверов для пинга (ByeDPI проверяется при подключении)"
+            _pingSummary.value = "Нет обычных VPN-серверов для пинга (экстренные режимы проверяются при подключении)"
             return
         }
 
@@ -567,7 +606,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _importStatus.value = msg
                     DiagnosticLogger.warn(LogCategory.IMPORT, msg)
                 } else {
-                    val existingRegular = _servers.value.filterNot { it.protocol == VpnProtocol.BYEDPI }
+                    val existingRegular = _servers.value.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
                     val merged = applyByeDpiPinning(parsed + existingRegular)
                     _servers.value = merged
                     VpnRuntimeState.serverPool = merged

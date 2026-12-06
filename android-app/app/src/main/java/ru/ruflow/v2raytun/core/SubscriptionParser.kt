@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import ru.ruflow.v2raytun.model.EmergencyFallbackPriority
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.VpnProtocol
@@ -232,7 +233,7 @@ object SubscriptionParser {
     fun saveServers(context: Context, servers: List<VpnServer>) {
         val arr = JSONArray()
         for (s in servers) {
-            if (s.protocol == VpnProtocol.BYEDPI) continue
+            if (s.protocol == VpnProtocol.BYEDPI || s.protocol == VpnProtocol.TG_WS_PROXY) continue
             arr.put(
                 JSONObject().apply {
                     put("id", s.id)
@@ -314,6 +315,9 @@ object SubscriptionParser {
                 put("experimentalFeaturesEnabled", settings.experimentalFeaturesEnabled)
                 put("byeDpiEmergencyEnabled", settings.byeDpiEmergencyEnabled)
                 put("byeDpiCmdArgs", settings.byeDpiCmdArgs)
+                put("tgWsProxyEnabled", settings.tgWsProxyEnabled)
+                put("tgWsCustomCfDomain", settings.tgWsCustomCfDomain)
+                put("emergencyFallbackPriority", settings.emergencyFallbackPriority.name)
             }
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -331,11 +335,17 @@ object SubscriptionParser {
         return runCatching {
             val obj = JSONObject(raw)
             val defaultArgs = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
+            val priority = runCatching {
+                EmergencyFallbackPriority.valueOf(
+                    obj.optString("emergencyFallbackPriority", EmergencyFallbackPriority.BYEDPI_FIRST.name)
+                )
+            }.getOrDefault(EmergencyFallbackPriority.BYEDPI_FIRST)
+
             WatchdogSettings(
                 enabled = obj.optBoolean("enabled", true),
                 checkTelegram = obj.optBoolean("checkTelegram", true),
                 checkGoogle = obj.optBoolean("checkGoogle", true),
-                intervalSec = obj.optInt("intervalSec", 15).coerceIn(5, 300),
+                intervalSec = obj.optInt("intervalSec", 30).coerceIn(10, 300),
                 failureThreshold = obj.optInt("failureThreshold", 2).coerceIn(1, 10),
                 timeoutMs = obj.optInt("timeoutMs", 2500).coerceIn(500, 15000),
                 autoDisconnectWhenEmpty = obj.optBoolean("autoDisconnectWhenEmpty", true),
@@ -343,7 +353,10 @@ object SubscriptionParser {
                 pauseDurationMinutes = obj.optInt("pauseDurationMinutes", 15).coerceIn(1, 720),
                 experimentalFeaturesEnabled = obj.optBoolean("experimentalFeaturesEnabled", false),
                 byeDpiEmergencyEnabled = obj.optBoolean("byeDpiEmergencyEnabled", false),
-                byeDpiCmdArgs = obj.optString("byeDpiCmdArgs", defaultArgs).ifBlank { defaultArgs }
+                byeDpiCmdArgs = obj.optString("byeDpiCmdArgs", defaultArgs).ifBlank { defaultArgs },
+                tgWsProxyEnabled = obj.optBoolean("tgWsProxyEnabled", false),
+                tgWsCustomCfDomain = obj.optString("tgWsCustomCfDomain", "").trim(),
+                emergencyFallbackPriority = priority
             )
         }.getOrDefault(WatchdogSettings())
     }

@@ -3,9 +3,15 @@ package ru.ruflow.v2raytun.core
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import ru.ruflow.v2raytun.BuildConfig
 import ru.ruflow.v2raytun.model.CoreSelfCheck
@@ -21,18 +27,28 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Persistent structured diagnostic & crash logger for экстремистов.net (Android 16).
- * Captures uncaught exceptions, Xray core errors, VpnService failures, subscription parser issues,
- * and Watchdog events to a rolling file in filesDir/logs/ruflow-diagnostics.log so any issue
- * during testing can be copied or shared as a complete diagnostic bundle.
+ * Battery-friendly persistent structured diagnostic & crash logger for Экстремистов.net (Android 16).
+ *
+ * Battery optimizations:
+ * - INFO/DEBUG/WARN records are buffered in memory and flushed in a single batched disk write
+ *   every ~3 seconds (zero wakeups when idle — flush coroutine only runs when new lines are queued).
+ * - ERROR and CRASH records flush immediately so crash diagnostics are never lost.
+ * - Includes rate-limited logging helper (`infoThrottled`) for high-throughput ByeDPI / TG WS Proxy
+ *   components so background traffic never causes CPU or flash storage churn.
  */
 object DiagnosticLogger {
 
     private const val TAG = "RuFlowDiag"
     private const val MAX_MEMORY_RECORDS = 300
     private const val MAX_FILE_BYTES = 512 * 1024L
+    private const val FLUSH_DELAY_MS = 3000L
 
     private val lock = Any()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pendingDiskLines = ArrayList<String>(32)
+    private val throttleTimestamps = HashMap<String, Long>()
+
+    private var flushJob: Job? = null
     private var logFile: File? = null
     private var crashMarkerFile: File? = null
     private var initialized = false
@@ -64,7 +80,7 @@ object DiagnosticLogger {
 
             info(
                 LogCategory.SYSTEM,
-                "Запуск экстремистов.net ${BuildConfig.VERSION_NAME} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ABI: ${Build.SUPPORTED_ABIS.joinToString(",")}"
+                "Запуск Экстремистов.net ${BuildConfig.VERSION_NAME} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ABI: ${Build.SUPPORTED_ABIS.joinToString(",")}"
             )
         }
     }
@@ -76,7 +92,7 @@ object DiagnosticLogger {
                 val ts = formatTimestamp()
                 val trace = stackTraceToString(throwable)
                 val msg = "Неперехваченный сбой в потоке '${thread.name}': ${throwable.javaClass.simpleName}: ${throwable.message}"
-                writeRecord(LogSeverity.CRASH, LogCategory.SYSTEM, msg, trace, ts)
+                writeRecord(LogSeverity.CRASH, LogCategory.SYSTEM, msg, trace, ts, flushImmediately = true)
                 crashMarkerFile?.writeText("$ts\n$msg\n$trace")
             }
             previous?.uncaughtException(thread, throwable)
@@ -85,21 +101,69 @@ object DiagnosticLogger {
 
     fun info(category: LogCategory, message: String) {
         Log.i(TAG, "[${category.name}] $message")
-        writeRecord(LogSeverity.INFO, category, message, null)
+        writeRecord(LogSeverity.INFO, category, message, null, flushImmediately = false)
+    }
+
+    /**
+     * Battery-friendly rate-limited INFO logger for ByeDPI / TG WS Proxy runtime events.
+     * Drops repeated logs with the same key within `minIntervalMs` so active sockets never spam disk/UI.
+     */
+    fun infoThrottled(category: LogCategory, key: String, minIntervalMs: Long, message: String) {
+        val now = System.currentTimeMillis()
+        val allowed = synchronized(throttleTimestamps) {
+            val prev = throttleTimestamps[key] ?: 0L
+            if (now - prev >= minIntervalMs) {
+                throttleTimestamps[key] = now
+                if (throttleTimestamps.size > 64) {
+                    throttleTimestamps.entries.removeAll { now - it.value > 300_000L }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if (allowed) {
+            info(category, message)
+        }
     }
 
     fun warn(category: LogCategory, message: String, throwable: Throwable? = null) {
         Log.w(TAG, "[${category.name}] $message", throwable)
-        writeRecord(LogSeverity.WARN, category, message, throwable?.let(::stackTraceToString))
+        writeRecord(LogSeverity.WARN, category, message, throwable?.let(::stackTraceToString), flushImmediately = false)
+    }
+
+    fun warnThrottled(
+        category: LogCategory,
+        key: String,
+        minIntervalMs: Long,
+        message: String,
+        throwable: Throwable? = null
+    ) {
+        val now = System.currentTimeMillis()
+        val allowed = synchronized(throttleTimestamps) {
+            val prev = throttleTimestamps[key] ?: 0L
+            if (now - prev >= minIntervalMs) {
+                throttleTimestamps[key] = now
+                true
+            } else {
+                false
+            }
+        }
+        if (allowed) {
+            warn(category, message, throwable)
+        }
     }
 
     fun error(category: LogCategory, message: String, throwable: Throwable? = null) {
         Log.e(TAG, "[${category.name}] $message", throwable)
-        writeRecord(LogSeverity.ERROR, category, message, throwable?.let(::stackTraceToString))
+        writeRecord(LogSeverity.ERROR, category, message, throwable?.let(::stackTraceToString), flushImmediately = true)
     }
 
     fun clearLogs() {
         synchronized(lock) {
+            flushJob?.cancel()
+            flushJob = null
+            pendingDiskLines.clear()
             _records.value = emptyList()
             _lastCrashTime.value = null
             runCatching { logFile?.writeText("") }
@@ -108,11 +172,25 @@ object DiagnosticLogger {
         info(LogCategory.SYSTEM, "Журнал диагностики очищен пользователем.")
     }
 
-    fun getLogFile(): File? = logFile
+    fun flushPendingNow() {
+        val batch = synchronized(lock) {
+            if (pendingDiskLines.isEmpty()) return
+            val copy = pendingDiskLines.joinToString("\n") + "\n"
+            pendingDiskLines.clear()
+            copy
+        }
+        writeBatchToDisk(batch)
+    }
+
+    fun getLogFile(): File? {
+        flushPendingNow()
+        return logFile
+    }
 
     fun buildShareableReport(context: Context, selfCheck: CoreSelfCheck, activeConfigPreview: String?): String {
+        flushPendingNow()
         val sb = StringBuilder()
-        sb.appendLine("=== экстремистов.net Diagnostic Report ===")
+        sb.appendLine("=== Экстремистов.net Diagnostic Report ===")
         sb.appendLine("Generated: ${formatTimestamp()}")
         sb.appendLine("App Version: ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
@@ -162,7 +240,8 @@ object DiagnosticLogger {
         category: LogCategory,
         message: String,
         stackTrace: String?,
-        ts: String = formatTimestamp()
+        ts: String = formatTimestamp(),
+        flushImmediately: Boolean
     ) {
         val record = DiagnosticLogRecord(
             id = UUID.randomUUID().toString(),
@@ -173,23 +252,8 @@ object DiagnosticLogger {
             stackTrace = stackTrace
         )
 
-        synchronized(lock) {
-            _records.value = (listOf(record) + _records.value).take(MAX_MEMORY_RECORDS)
-            if (severity == LogSeverity.CRASH) {
-                _lastCrashTime.value = ts
-            }
-            appendToDisk(record)
-        }
-    }
-
-    private fun appendToDisk(record: DiagnosticLogRecord) {
-        val file = logFile ?: return
-        runCatching {
-            if (file.exists() && file.length() > MAX_FILE_BYTES) {
-                val tail = file.readLines().takeLast(120).joinToString("\n") + "\n"
-                file.writeText(tail)
-            }
-            val line = JSONObject().apply {
+        val serialized = runCatching {
+            JSONObject().apply {
                 put("ts", record.timestamp)
                 put("sev", record.severity.name)
                 put("cat", record.category.name)
@@ -198,7 +262,51 @@ object DiagnosticLogger {
                     put("stack", record.stackTrace.take(4000))
                 }
             }.toString()
-            file.appendText(line + "\n")
+        }.getOrNull()
+
+        var immediateBatch: String? = null
+        synchronized(lock) {
+            _records.value = (listOf(record) + _records.value).take(MAX_MEMORY_RECORDS)
+            if (severity == LogSeverity.CRASH) {
+                _lastCrashTime.value = ts
+            }
+            if (serialized != null) {
+                pendingDiskLines.add(serialized)
+                if (flushImmediately || pendingDiskLines.size >= 25) {
+                    immediateBatch = pendingDiskLines.joinToString("\n") + "\n"
+                    pendingDiskLines.clear()
+                    flushJob?.cancel()
+                    flushJob = null
+                } else if (flushJob == null || flushJob?.isActive != true) {
+                    flushJob = ioScope.launch {
+                        delay(FLUSH_DELAY_MS)
+                        flushPendingNow()
+                    }
+                }
+            }
+        }
+
+        if (immediateBatch != null) {
+            if (severity == LogSeverity.CRASH) {
+                // Synchronous write for uncaught crash before process exits
+                writeBatchToDisk(immediateBatch!!)
+            } else {
+                val toWrite = immediateBatch!!
+                ioScope.launch { writeBatchToDisk(toWrite) }
+            }
+        }
+    }
+
+    private fun writeBatchToDisk(batchText: String) {
+        val file = logFile ?: return
+        synchronized(lock) {
+            runCatching {
+                if (file.exists() && file.length() > MAX_FILE_BYTES) {
+                    val tail = file.readLines().takeLast(120).joinToString("\n") + "\n"
+                    file.writeText(tail)
+                }
+                file.appendText(batchText)
+            }
         }
     }
 

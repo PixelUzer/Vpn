@@ -417,14 +417,50 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(proguardContent, /io\.github\.dovecoteescapee\.byedpi\.core\.\*\*/);
 
   assert.match(xrayConfigContent, /buildByeDpiOutbound/);
+  assert.match(xrayConfigContent, /buildTgWsOutbound/);
+  assert.match(xrayConfigContent, /geoip:telegram/);
   assert.match(xrayConfigContent, /useLocalByeDpiSocks/);
   assert.match(pingerContent, /VpnProtocol\.BYEDPI/);
+  assert.match(pingerContent, /VpnProtocol\.TG_WS_PROXY/);
   assert.match(viewModelContent, /applyByeDpiPinning/);
   assert.match(viewModelContent, /ByeDpiCoreBridge/);
+  assert.match(viewModelContent, /TgWsProxyBridge/);
   assert.match(mainScreenContent, /Экспериментальные функции/);
   assert.match(mainScreenContent, /Экстренный режим ByeDPI/);
+  assert.match(mainScreenContent, /Обход Telegram без VPN \(TG WS Proxy\)/);
+  assert.match(mainScreenContent, /Автовыбор при сбое всех VPN-серверов/);
   assert.match(mainScreenContent, /ByeDpiCoreBridge\.PRESETS/);
+  assert.match(mainScreenContent, /LogCategory\.BYEDPI/);
+  assert.match(mainScreenContent, /LogCategory\.TG_WS/);
+  assert.doesNotMatch(mainScreenContent, /SettingsToggleRow/);
   assert.match(vpnServiceContent, /ByeDpiCoreBridge\.start/);
   assert.match(vpnServiceContent, /ByeDpiCoreBridge\.stop/);
-  assert.match(vpnServiceContent, /экстренный режим ByeDPI не ответил/);
+  assert.match(vpnServiceContent, /TgWsProxyBridge\.start/);
+  assert.match(vpnServiceContent, /TgWsProxyBridge\.stop/);
+  assert.match(vpnServiceContent, /resolveEmergencyFailoverOrder/);
+  assert.match(vpnServiceContent, /isDeviceScreenInteractive/);
+  assert.match(vpnServiceContent, /экстренный режим \(/);
+
+  // TG WS Proxy & battery-friendly logging verification
+  const tgWsBridgePath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/TgWsProxyBridge.kt');
+  assert.ok(fs.existsSync(tgWsBridgePath), `Missing TG WS Proxy file: ${tgWsBridgePath}`);
+  const tgWsContent = fs.readFileSync(tgWsBridgePath, 'utf8');
+  assert.match(tgWsContent, /TG_WS_SERVER_ID/);
+  assert.match(tgWsContent, /🇷🇺 TG WS Proxy/);
+  assert.match(tgWsContent, /extractDcFromMtprotoInit/);
+  assert.match(tgWsContent, /web\.telegram\.org/);
+  assert.match(tgWsContent, /probeTelegramWsReady/);
+  assert.match(tgWsContent, /LogCategory\.TG_WS/);
+
+  assert.match(modelsContent, /TG_WS_PROXY\("TG WS Proxy"\)/);
+  assert.match(modelsContent, /enum class EmergencyFallbackPriority/);
+  assert.match(modelsContent, /BYEDPI\("ByeDPI"\)/);
+  assert.match(modelsContent, /TG_WS\("TG WS"\)/);
+  assert.match(modelsContent, /tgWsProxyEnabled: Boolean = false/);
+  assert.match(modelsContent, /emergencyFallbackPriority: EmergencyFallbackPriority/);
+  assert.match(subParserContent, /tgWsProxyEnabled/);
+  assert.match(subParserContent, /emergencyFallbackPriority/);
+  assert.match(diagContent, /infoThrottled/);
+  assert.match(diagContent, /flushPendingNow/);
+  assert.match(byeDpiBridgeContent, /LogCategory\.BYEDPI/);
 });

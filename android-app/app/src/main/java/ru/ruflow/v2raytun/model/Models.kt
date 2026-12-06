@@ -9,7 +9,15 @@ enum class VpnProtocol(val label: String) {
     SHADOWSOCKS("Shadowsocks"),
     HYSTERIA2("Hysteria2"),
     AMNEZIA_WG("AmneziaWG"),
-    BYEDPI("ByeDPI")
+    BYEDPI("ByeDPI"),
+    TG_WS_PROXY("TG WS Proxy")
+}
+
+enum class EmergencyFallbackPriority(val label: String) {
+    BYEDPI_FIRST("Сначала ByeDPI"),
+    TG_WS_FIRST("Сначала TG WS"),
+    BYEDPI_ONLY("Только ByeDPI"),
+    TG_WS_ONLY("Только TG WS")
 }
 
 enum class ServerStatus {
@@ -48,7 +56,9 @@ enum class LogCategory(val label: String) {
     WATCHDOG("Watchdog"),
     IMPORT("Подписки"),
     PING("Пинг"),
-    BYPASS("Обход РФ")
+    BYPASS("Обход РФ"),
+    BYEDPI("ByeDPI"),
+    TG_WS("TG WS")
 }
 
 @Immutable
@@ -120,7 +130,7 @@ data class WatchdogSettings(
     val enabled: Boolean = true,
     val checkTelegram: Boolean = true,
     val checkGoogle: Boolean = true,
-    val intervalSec: Int = 15,
+    val intervalSec: Int = 30,
     val failureThreshold: Int = 2,
     val timeoutMs: Int = 2500,
     val autoDisconnectWhenEmpty: Boolean = true,
@@ -128,7 +138,10 @@ data class WatchdogSettings(
     val pauseDurationMinutes: Int = 15,
     val experimentalFeaturesEnabled: Boolean = false,
     val byeDpiEmergencyEnabled: Boolean = false,
-    val byeDpiCmdArgs: String = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
+    val byeDpiCmdArgs: String = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s",
+    val tgWsProxyEnabled: Boolean = false,
+    val tgWsCustomCfDomain: String = "",
+    val emergencyFallbackPriority: EmergencyFallbackPriority = EmergencyFallbackPriority.BYEDPI_FIRST
 )
 
 @Immutable

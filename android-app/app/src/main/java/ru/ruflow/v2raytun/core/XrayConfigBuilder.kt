@@ -25,7 +25,7 @@ object XrayConfigBuilder {
         val root = JSONObject()
         val hostIsIp = isIpAddress(server.host)
 
-        root.put("log", JSONObject().put("loglevel", "warning"))
+        root.put("log", JSONObject().put("loglevel", "error"))
 
         // Split DNS:
         // - Russian domains -> 77.88.8.8 (routed direct)
@@ -122,16 +122,26 @@ object XrayConfigBuilder {
         }
         root.put("inbounds", inbounds)
 
-        // Outbounds: proxy FIRST (default route), then direct, block, and dns-out
+        val isTgWsOnly = server.protocol == VpnProtocol.TG_WS_PROXY
+
+        // Outbounds:
+        // - For TG_WS_PROXY, default outbound is `direct` (all normal apps stay fast) and only Telegram
+        //   DC IPs / domains are routed into local `proxy` (TgWsProxyBridge 127.0.0.1:10901).
+        // - For all other protocols (including ByeDPI), `proxy` is first (default route).
+        val directOutbound = JSONObject().apply {
+            put("tag", "direct")
+            put("protocol", "freedom")
+            put("settings", JSONObject().put("domainStrategy", "UseIP"))
+        }
+        val proxyOutbound = buildProxyOutbound(server, useLocalByeDpiSocks)
         val outbounds = JSONArray().apply {
-            put(buildProxyOutbound(server, useLocalByeDpiSocks))
-            put(
-                JSONObject().apply {
-                    put("tag", "direct")
-                    put("protocol", "freedom")
-                    put("settings", JSONObject().put("domainStrategy", "UseIP"))
-                }
-            )
+            if (isTgWsOnly) {
+                put(directOutbound)
+                put(proxyOutbound)
+            } else {
+                put(proxyOutbound)
+                put(directOutbound)
+            }
             put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
             put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
         }
@@ -173,13 +183,13 @@ object XrayConfigBuilder {
                     put("outboundTag", "dns-out")
                 }
             )
-            // Send Xray's own DNS lookups for 1.1.1.1 / 8.8.8.8 through VPN proxy
+            // Send Xray's own DNS lookups for 1.1.1.1 / 8.8.8.8 through VPN proxy (or direct for TG WS mode)
             put(
                 JSONObject().apply {
                     put("type", "field")
                     put("inboundTag", JSONArray().put("dns-in"))
                     put("ip", JSONArray().put("1.1.1.1").put("8.8.8.8"))
-                    put("outboundTag", "proxy")
+                    put("outboundTag", if (isTgWsOnly) "direct" else "proxy")
                 }
             )
             // Send Russian DNS lookups directly
@@ -191,23 +201,65 @@ object XrayConfigBuilder {
                     put("outboundTag", "direct")
                 }
             )
-            if (directDomains.isNotEmpty()) {
+            if (isTgWsOnly) {
+                // Route Telegram DC IP ranges and Telegram domains through local TgWsProxyBridge (127.0.0.1:10901)
                 put(
                     JSONObject().apply {
                         put("type", "field")
-                        put("outboundTag", "direct")
-                        put("domain", JSONArray(directDomains.toList()))
+                        put("outboundTag", "proxy")
+                        put(
+                            "ip",
+                            JSONArray().apply {
+                                put("geoip:telegram")
+                                put("149.154.160.0/20")
+                                put("91.108.4.0/22")
+                                put("91.108.8.0/22")
+                                put("91.108.12.0/22")
+                                put("91.108.16.0/22")
+                                put("91.108.20.0/22")
+                                put("91.108.56.0/22")
+                                put("91.105.192.0/23")
+                                put("95.161.64.0/20")
+                                put("185.76.151.0/24")
+                            }
+                        )
                     }
                 )
-            }
-            if (directIps.isNotEmpty()) {
                 put(
                     JSONObject().apply {
                         put("type", "field")
-                        put("outboundTag", "direct")
-                        put("ip", JSONArray(directIps.toList()))
+                        put("outboundTag", "proxy")
+                        put(
+                            "domain",
+                            JSONArray().apply {
+                                put("geosite:telegram")
+                                put("domain:telegram.org")
+                                put("domain:t.me")
+                                put("domain:telegram.me")
+                                put("domain:telesco.pe")
+                            }
+                        )
                     }
                 )
+            } else {
+                if (directDomains.isNotEmpty()) {
+                    put(
+                        JSONObject().apply {
+                            put("type", "field")
+                            put("outboundTag", "direct")
+                            put("domain", JSONArray(directDomains.toList()))
+                        }
+                    )
+                }
+                if (directIps.isNotEmpty()) {
+                    put(
+                        JSONObject().apply {
+                            put("type", "field")
+                            put("outboundTag", "direct")
+                            put("ip", JSONArray(directIps.toList()))
+                        }
+                    )
+                }
             }
         }
 
@@ -228,7 +280,11 @@ object XrayConfigBuilder {
      * Must NOT include `tun` inbound or conflicting ports so multiple probes can run concurrently.
      */
     fun buildDelayTestConfigJson(server: VpnServer): String? {
-        if (server.protocol == VpnProtocol.AMNEZIA_WG || server.protocol == VpnProtocol.BYEDPI) {
+        if (
+            server.protocol == VpnProtocol.AMNEZIA_WG ||
+            server.protocol == VpnProtocol.BYEDPI ||
+            server.protocol == VpnProtocol.TG_WS_PROXY
+        ) {
             return null
         }
         val proxyOutbound = runCatching { buildProxyOutbound(server, useLocalByeDpiSocks = false) }.getOrNull() ?: return null
@@ -252,7 +308,31 @@ object XrayConfigBuilder {
             VpnProtocol.SHADOWSOCKS -> buildShadowsocksOutbound(server)
             VpnProtocol.HYSTERIA2 -> buildHysteria2Outbound(server)
             VpnProtocol.BYEDPI -> buildByeDpiOutbound(server, useLocalByeDpiSocks)
+            VpnProtocol.TG_WS_PROXY -> buildTgWsOutbound(server)
             else -> buildVlessOutbound(server)
+        }
+    }
+
+    /**
+     * Local SOCKS5 outbound pointing to our embedded Telegram MTProto WebSocket bridge
+     * (`TgWsProxyBridge`, inspired by `valnesfjord/tg-ws-proxy-rs`) on `127.0.0.1:10901`.
+     */
+    private fun buildTgWsOutbound(server: VpnServer): JSONObject {
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "socks")
+            put(
+                "settings",
+                JSONObject().put(
+                    "servers",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("address", server.host.ifBlank { "127.0.0.1" })
+                            put("port", if (server.port in 1..65535) server.port else 10901)
+                        }
+                    )
+                )
+            )
         }
     }
 

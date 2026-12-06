@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,7 @@ import ru.ruflow.v2raytun.core.ServerPinger
 import ru.ruflow.v2raytun.core.SubscriptionParser
 import ru.ruflow.v2raytun.core.XrayConfigBuilder
 import ru.ruflow.v2raytun.model.ConnectionState
+import ru.ruflow.v2raytun.model.EmergencyFallbackPriority
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.ServerStatus
@@ -40,6 +42,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 
 object VpnRuntimeState {
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
@@ -69,6 +72,35 @@ object VpnRuntimeState {
     @Volatile
     var watchdogSettings: WatchdogSettings = WatchdogSettings()
 
+    fun isEmergencyProtocol(protocol: VpnProtocol): Boolean =
+        protocol == VpnProtocol.BYEDPI || protocol == VpnProtocol.TG_WS_PROXY
+
+    fun buildPinnedEmergencyServers(
+        settings: WatchdogSettings,
+        existingList: List<VpnServer> = emptyList()
+    ): List<VpnServer> {
+        if (!settings.experimentalFeaturesEnabled) return emptyList()
+        val existingByeDpi = existingList.firstOrNull {
+            it.protocol == VpnProtocol.BYEDPI || it.id == ByeDpiCoreBridge.BYEDPI_SERVER_ID
+        }
+        val existingTgWs = existingList.firstOrNull {
+            it.protocol == VpnProtocol.TG_WS_PROXY || it.id == TgWsProxyBridge.TG_WS_SERVER_ID
+        }
+        val byeDpi = if (settings.byeDpiEmergencyEnabled) {
+            ByeDpiCoreBridge.buildByeDpiServer(settings.byeDpiCmdArgs, existingByeDpi)
+        } else null
+        val tgWs = if (settings.tgWsProxyEnabled) {
+            TgWsProxyBridge.buildTgWsServer(settings.tgWsCustomCfDomain, existingTgWs)
+        } else null
+
+        return when (settings.emergencyFallbackPriority) {
+            EmergencyFallbackPriority.TG_WS_FIRST, EmergencyFallbackPriority.TG_WS_ONLY ->
+                listOfNotNull(tgWs, byeDpi)
+            else ->
+                listOfNotNull(byeDpi, tgWs)
+        }
+    }
+
     /**
      * Fast (<2ms), Main-Thread-safe hydration for Quick Settings Tiles.
      * Reads only SharedPreferences (settings, saved servers, active server) and NEVER runs
@@ -78,16 +110,11 @@ object VpnRuntimeState {
         val loadedSettings = SubscriptionParser.loadWatchdogSettings(context)
         watchdogSettings = loadedSettings
 
-        val byeDpiActive = loadedSettings.experimentalFeaturesEnabled && loadedSettings.byeDpiEmergencyEnabled
-
         if (serverPool.isEmpty()) {
             val savedServers = SubscriptionParser.loadServers(context)
-            val combined = if (byeDpiActive) {
-                listOf(ByeDpiCoreBridge.buildByeDpiServer(loadedSettings.byeDpiCmdArgs)) +
-                    savedServers.filterNot { it.protocol == VpnProtocol.BYEDPI }
-            } else {
-                savedServers.filterNot { it.protocol == VpnProtocol.BYEDPI }
-            }
+                .filterNot { isEmergencyProtocol(it.protocol) }
+            val pinnedEmergency = buildPinnedEmergencyServers(loadedSettings)
+            val combined = pinnedEmergency + savedServers
             if (combined.isNotEmpty()) {
                 serverPool = combined
             }
@@ -132,8 +159,8 @@ object VpnRuntimeState {
         deprioritizeRussia: Boolean = watchdogSettings.deprioritizeRussiaInFailover
     ): VpnServer? {
         if (servers.isEmpty()) return null
-        // Always prefer real VPN servers over emergency ByeDPI unless no regular VPN server exists
-        val regularServers = servers.filter { it.protocol != VpnProtocol.BYEDPI }
+        // Always prefer real VPN servers over emergency ByeDPI / TG WS Proxy unless no regular VPN server exists
+        val regularServers = servers.filterNot { isEmergencyProtocol(it.protocol) }
         val basePool = if (regularServers.isNotEmpty()) regularServers else servers
         val nonFailed = basePool.filter { it.status != ServerStatus.FAILED }
         val pool = if (nonFailed.isNotEmpty()) nonFailed else basePool
@@ -319,9 +346,11 @@ class RuFlowVpnService : VpnService() {
         watchdogJob?.cancel()
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
+        TgWsProxyBridge.stop()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         serviceScope.cancel()
+        DiagnosticLogger.flushPendingNow()
         super.onDestroy()
     }
 
@@ -357,9 +386,10 @@ class RuFlowVpnService : VpnService() {
         val serverToResume = resolveStartupTargetServer()
         pausedServer = serverToResume
 
-        // Stop Xray core, ByeDPI, and close TUN immediately so VPN is completely off during the pause
+        // Stop Xray core, ByeDPI, TG WS Proxy, and close TUN immediately so VPN is completely off during the pause
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
+        TgWsProxyBridge.stop()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -415,17 +445,29 @@ class RuFlowVpnService : VpnService() {
                 )
             )
 
-            // Stop previous Xray core and ByeDPI BEFORE closing old TUN interface
+            // Stop previous Xray core, ByeDPI, and TG WS Proxy BEFORE closing old TUN interface
             XrayCoreBridge.stopCore()
             ByeDpiCoreBridge.stop()
+            TgWsProxyBridge.stop()
             runCatching { vpnInterface?.close() }
             vpnInterface = null
 
             val isByeDpi = server.protocol == VpnProtocol.BYEDPI
+            val isTgWs = server.protocol == VpnProtocol.TG_WS_PROXY
             val nativeByeDpiReady = if (isByeDpi) {
                 ByeDpiCoreBridge.start(VpnRuntimeState.watchdogSettings.byeDpiCmdArgs)
             } else {
                 false
+            }
+            if (isTgWs) {
+                val tgWsStarted = TgWsProxyBridge.start(VpnRuntimeState.watchdogSettings.tgWsCustomCfDomain)
+                if (!tgWsStarted) {
+                    stopVpnInternal(
+                        "Не удалось запустить локальный TG WS Proxy (127.0.0.1:${TgWsProxyBridge.TG_WS_PORT}).",
+                        isOutageCutoff = true
+                    )
+                    return false
+                }
             }
 
             val builder = Builder()
@@ -476,6 +518,7 @@ class RuFlowVpnService : VpnService() {
             val coreStarted = XrayCoreBridge.saveAndStartCore(this, configJson, tun.fd)
             if (!coreStarted) {
                 ByeDpiCoreBridge.stop()
+                TgWsProxyBridge.stop()
                 DiagnosticLogger.error(
                     LogCategory.CORE,
                     "Xray core не стартовал для «${server.name}». Проверьте вкладку «Логи»."
@@ -489,10 +532,14 @@ class RuFlowVpnService : VpnService() {
 
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
             QuickSettingsTileUpdater.requestUpdateAll(this)
-            val modeDetails = if (isByeDpi) {
-                if (nativeByeDpiReady) "ByeDPI (ciadpi 127.0.0.1:${ByeDpiCoreBridge.BYEDPI_PORT})" else "ByeDPI TLS-fragment fallback"
-            } else {
-                server.protocol.label
+            val modeDetails = when {
+                isByeDpi -> if (nativeByeDpiReady) {
+                    "ByeDPI (ciadpi 127.0.0.1:${ByeDpiCoreBridge.BYEDPI_PORT})"
+                } else {
+                    "ByeDPI TLS-fragment fallback"
+                }
+                isTgWs -> "TG WS Proxy (tg-ws-proxy-rs · 127.0.0.1:${TgWsProxyBridge.TG_WS_PORT})"
+                else -> server.protocol.label
             }
             VpnRuntimeState.addLog(
                 "success",
@@ -501,7 +548,11 @@ class RuFlowVpnService : VpnService() {
 
             updateStatusNotification(
                 title = "Экстремистов.net · ${server.name}",
-                text = "В обходе $bypassedCount прил. · Watchdog TG/Google активен"
+                text = if (isTgWs) {
+                    "Обход Telegram через WebSocket · остальные сайты напрямую"
+                } else {
+                    "В обходе $bypassedCount прил. · Watchdog активен"
+                }
             )
 
             if (startWatchdog) {
@@ -510,6 +561,7 @@ class RuFlowVpnService : VpnService() {
             return true
         } catch (err: Throwable) {
             ByeDpiCoreBridge.stop()
+            TgWsProxyBridge.stop()
             DiagnosticLogger.error(
                 LogCategory.VPN,
                 "Критическая ошибка старта туннеля для «${server.name}»: ${err.javaClass.simpleName}: ${err.message}",
@@ -523,6 +575,11 @@ class RuFlowVpnService : VpnService() {
         }
     }
 
+    private fun isDeviceScreenInteractive(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isInteractive }.getOrDefault(true)
+    }
+
     private fun startWatchdogLoop(server: VpnServer) {
         watchdogJob?.cancel()
         val settings = VpnRuntimeState.watchdogSettings
@@ -532,14 +589,15 @@ class RuFlowVpnService : VpnService() {
             var consecutiveFailures = 0
             var loggedOfflineWait = false
             // Brief warm-up delay so Xray TUN + TLS/Reality/Hysteria2 handshake settles before first check
-            delay(4000L)
+            delay(5000L)
 
             while (isActive) {
                 val liveSettings = VpnRuntimeState.watchdogSettings
                 if (!liveSettings.enabled) break
                 val active = VpnRuntimeState.activeServer.value ?: break
+                val screenOn = isDeviceScreenInteractive()
 
-                // Do NOT falsely fail/disconnect when the phone itself temporarily has no cellular/Wi-Fi (e.g. reboot or elevator)
+                // Do NOT falsely fail/disconnect when the phone itself temporarily has no cellular/Wi-Fi
                 if (!ServerPinger.hasActiveInternet(this@RuFlowVpnService)) {
                     if (!loggedOfflineWait) {
                         DiagnosticLogger.info(
@@ -548,41 +606,84 @@ class RuFlowVpnService : VpnService() {
                         )
                         loggedOfflineWait = true
                     }
-                    delay(5000L)
+                    delay(if (screenOn) 15_000L else 60_000L)
                     continue
                 }
                 loggedOfflineWait = false
 
-                val targetProbe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
-                    checkTelegram = liveSettings.checkTelegram,
-                    checkGoogle = liveSettings.checkGoogle
-                )
+                val ok: Boolean
+                val nextLatency: Int?
+                val tgOk: Boolean
+                val ggOk: Boolean
 
-                val ok = targetProbe.isHealthy(liveSettings.checkTelegram, liveSettings.checkGoogle)
+                if (active.protocol == VpnProtocol.TG_WS_PROXY) {
+                    val (wsOk, wsRtt) = TgWsProxyBridge.probeTelegramWsReady(liveSettings.tgWsCustomCfDomain)
+                    ok = wsOk
+                    nextLatency = wsRtt ?: active.latencyMs
+                    tgOk = wsOk
+                    ggOk = active.googleOk ?: true
+                } else {
+                    val targetProbe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
+                        checkTelegram = liveSettings.checkTelegram,
+                        checkGoogle = liveSettings.checkGoogle
+                    )
+                    ok = targetProbe.isHealthy(liveSettings.checkTelegram, liveSettings.checkGoogle)
+                    nextLatency = targetProbe.avgLatencyMs ?: active.latencyMs
+                    tgOk = targetProbe.telegramOk
+                    ggOk = targetProbe.googleOk
+                }
 
                 if (ok) {
                     consecutiveFailures = 0
-                    val updated = active.copy(
-                        latencyMs = targetProbe.avgLatencyMs ?: active.latencyMs,
-                        status = ServerStatus.HEALTHY,
-                        telegramOk = targetProbe.telegramOk,
-                        googleOk = targetProbe.googleOk
-                    )
-                    VpnRuntimeState.setActiveServer(updated)
+                    val latencyChangedSignificantly = nextLatency != null &&
+                        (active.latencyMs == null || abs(nextLatency - active.latencyMs) >= 20)
+                    val stateChanged = active.status != ServerStatus.HEALTHY ||
+                        active.telegramOk != tgOk ||
+                        active.googleOk != ggOk
+                    if (stateChanged || latencyChangedSignificantly) {
+                        VpnRuntimeState.setActiveServer(
+                            active.copy(
+                                latencyMs = nextLatency,
+                                status = ServerStatus.HEALTHY,
+                                telegramOk = tgOk,
+                                googleOk = ggOk
+                            )
+                        )
+                    }
                 } else {
                     consecutiveFailures++
+                    if (active.protocol == VpnProtocol.BYEDPI) {
+                        DiagnosticLogger.warn(
+                            LogCategory.BYEDPI,
+                            "Сбой проверки ByeDPI ($consecutiveFailures/${liveSettings.failureThreshold}): TG=${if (tgOk) "ОК" else "СБОЙ"}, Google=${if (ggOk) "ОК" else "СБОЙ"}"
+                        )
+                    } else if (active.protocol == VpnProtocol.TG_WS_PROXY) {
+                        DiagnosticLogger.warn(
+                            LogCategory.TG_WS,
+                            "Сбой проверки TG WS Proxy ($consecutiveFailures/${liveSettings.failureThreshold}): Telegram WebSocket недоступен"
+                        )
+                    }
                     VpnRuntimeState.addLog(
                         "warning",
                         "Сбой проверки через туннель «${active.name}» ($consecutiveFailures/${liveSettings.failureThreshold}): " +
-                            "TG=${if (targetProbe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (targetProbe.googleOk) "ОК" else "СБОЙ"}"
+                            "TG=${if (tgOk) "ОК" else "СБОЙ"}, Google=${if (ggOk) "ОК" else "СБОЙ"}"
                     )
                     if (consecutiveFailures >= liveSettings.failureThreshold) {
                         failedIdsInSession.add(active.id)
-                        attemptFailoverSwitch("Нет ответа Telegram/Google через «${active.name}»")
+                        attemptFailoverSwitch("Нет ответа через «${active.name}»")
                         break
                     }
                 }
-                delay(liveSettings.intervalSec.coerceAtLeast(5) * 1000L)
+
+                // Battery optimization: when screen is OFF (standby), slow down Watchdog 4x (120-240s)
+                // so the cellular radio enters RRC_IDLE deep sleep instead of waking every 15-30s!
+                val baseIntervalSec = liveSettings.intervalSec.coerceAtLeast(15)
+                val effectiveIntervalSec = if (screenOn) {
+                    baseIntervalSec
+                } else {
+                    (baseIntervalSec * 4).coerceIn(120, 240)
+                }
+                delay(effectiveIntervalSec * 1000L)
             }
         }
     }
@@ -599,10 +700,10 @@ class RuFlowVpnService : VpnService() {
                 if (deprioritizeRu) " (серверы РФ в конце очереди)..." else "..."
         )
 
-        // Phase 1: Try ONLY regular VPN servers first (NEVER ByeDPI while any regular VPN server might work)
+        // Phase 1: Try ONLY regular VPN servers first (NEVER emergency engines while any regular VPN server might work)
         val rawCandidates = VpnRuntimeState.serverPool
             .filter {
-                it.protocol != VpnProtocol.BYEDPI &&
+                !VpnRuntimeState.isEmergencyProtocol(it.protocol) &&
                     it.id !in failedIdsInSession &&
                     it.status != ServerStatus.FAILED
             }
@@ -637,53 +738,122 @@ class RuFlowVpnService : VpnService() {
             }
         }
 
-        // Phase 2: Emergency ByeDPI fallback — activated ONLY when NO regular VPN servers work at all!
-        val byeDpiEnabled = settings.experimentalFeaturesEnabled && settings.byeDpiEmergencyEnabled
-        var byeDpiAttemptedOrFailed = ByeDpiCoreBridge.BYEDPI_SERVER_ID in failedIdsInSession
-        if (byeDpiEnabled && !byeDpiAttemptedOrFailed) {
-            byeDpiAttemptedOrFailed = true
-            VpnRuntimeState.addLog(
-                "warning",
-                "Рабочие VPN-серверы не найдены — запускаю экстренный режим ByeDPI (🇷🇺)..."
-            )
-            val byeDpiServer = ByeDpiCoreBridge.buildByeDpiServer(settings.byeDpiCmdArgs)
-            val started = startTunnelForServer(byeDpiServer, startWatchdog = false)
-            if (started) {
-                delay(2500L)
-                val probe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
-                    checkTelegram = settings.checkTelegram,
-                    checkGoogle = settings.checkGoogle
-                )
-                if (probe.isHealthy(settings.checkTelegram, settings.checkGoogle)) {
-                    val verified = byeDpiServer.copy(
-                        latencyMs = probe.avgLatencyMs,
-                        status = ServerStatus.HEALTHY,
-                        telegramOk = probe.telegramOk,
-                        googleOk = probe.googleOk
+        // Phase 2: Experimental Emergency Fallback — activated ONLY when NO regular VPN servers work at all!
+        val emergencyOrder = resolveEmergencyFailoverOrder(settings)
+        val attemptedEmergencyLabels = ArrayList<String>(2)
+
+        for (protocol in emergencyOrder) {
+            when (protocol) {
+                VpnProtocol.BYEDPI -> {
+                    if (ByeDpiCoreBridge.BYEDPI_SERVER_ID in failedIdsInSession) continue
+                    attemptedEmergencyLabels.add("ByeDPI")
+                    DiagnosticLogger.info(
+                        LogCategory.BYEDPI,
+                        "Рабочие VPN-серверы не найдены — Watchdog активирует экстренный ByeDPI (🇷🇺)"
                     )
-                    VpnRuntimeState.setActiveServer(verified)
                     VpnRuntimeState.addLog(
-                        "success",
-                        "Экстренный режим ByeDPI (🇷🇺) активен и отвечает (${probe.avgLatencyMs ?: "—"} мс)."
+                        "warning",
+                        "Рабочие VPN-серверы не найдены — запускаю экстренный режим ByeDPI (🇷🇺)..."
                     )
-                    startWatchdogLoop(verified)
-                    return
-                } else {
-                    failedIdsInSession.add(ByeDpiCoreBridge.BYEDPI_SERVER_ID)
-                    VpnRuntimeState.addLog(
-                        "error",
-                        "Экстренный режим ByeDPI не ответил: TG=${if (probe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (probe.googleOk) "ОК" else "СБОЙ"}."
-                    )
+                    val byeDpiServer = ByeDpiCoreBridge.buildByeDpiServer(settings.byeDpiCmdArgs)
+                    val started = startTunnelForServer(byeDpiServer, startWatchdog = false)
+                    if (started) {
+                        delay(2500L)
+                        val probe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
+                            checkTelegram = settings.checkTelegram,
+                            checkGoogle = settings.checkGoogle
+                        )
+                        if (probe.isHealthy(settings.checkTelegram, settings.checkGoogle)) {
+                            val verified = byeDpiServer.copy(
+                                latencyMs = probe.avgLatencyMs,
+                                status = ServerStatus.HEALTHY,
+                                telegramOk = probe.telegramOk,
+                                googleOk = probe.googleOk
+                            )
+                            VpnRuntimeState.setActiveServer(verified)
+                            DiagnosticLogger.info(
+                                LogCategory.BYEDPI,
+                                "Экстренный режим ByeDPI (🇷🇺) прошёл проверку (${probe.avgLatencyMs ?: "—"} мс)"
+                            )
+                            VpnRuntimeState.addLog(
+                                "success",
+                                "Экстренный режим ByeDPI (🇷🇺) активен и отвечает (${probe.avgLatencyMs ?: "—"} мс)."
+                            )
+                            startWatchdogLoop(verified)
+                            return
+                        } else {
+                            failedIdsInSession.add(ByeDpiCoreBridge.BYEDPI_SERVER_ID)
+                            DiagnosticLogger.warn(
+                                LogCategory.BYEDPI,
+                                "Экстренный режим ByeDPI не ответил: TG=${if (probe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (probe.googleOk) "ОК" else "СБОЙ"}"
+                            )
+                            VpnRuntimeState.addLog(
+                                "error",
+                                "Экстренный режим ByeDPI не ответил: TG=${if (probe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (probe.googleOk) "ОК" else "СБОЙ"}."
+                            )
+                        }
+                    } else {
+                        failedIdsInSession.add(ByeDpiCoreBridge.BYEDPI_SERVER_ID)
+                    }
                 }
-            } else {
-                failedIdsInSession.add(ByeDpiCoreBridge.BYEDPI_SERVER_ID)
+                VpnProtocol.TG_WS_PROXY -> {
+                    if (TgWsProxyBridge.TG_WS_SERVER_ID in failedIdsInSession) continue
+                    attemptedEmergencyLabels.add("TG WS Proxy")
+                    DiagnosticLogger.info(
+                        LogCategory.TG_WS,
+                        "Рабочие VPN-серверы не найдены — Watchdog активирует экстренный TG WS Proxy (🇷🇺)"
+                    )
+                    VpnRuntimeState.addLog(
+                        "warning",
+                        "Рабочие VPN-серверы не найдены — запускаю экстренный обход Telegram (TG WS Proxy 🇷🇺)..."
+                    )
+                    val tgWsServer = TgWsProxyBridge.buildTgWsServer(settings.tgWsCustomCfDomain)
+                    val started = startTunnelForServer(tgWsServer, startWatchdog = false)
+                    if (started) {
+                        delay(1200L)
+                        val (wsOk, wsRtt) = TgWsProxyBridge.probeTelegramWsReady(settings.tgWsCustomCfDomain)
+                        if (wsOk) {
+                            val verified = tgWsServer.copy(
+                                latencyMs = wsRtt,
+                                status = ServerStatus.HEALTHY,
+                                telegramOk = true,
+                                googleOk = null
+                            )
+                            VpnRuntimeState.setActiveServer(verified)
+                            DiagnosticLogger.info(
+                                LogCategory.TG_WS,
+                                "Экстренный обход Telegram (TG WS Proxy 🇷🇺) активен и отвечает (${wsRtt ?: "—"} мс)"
+                            )
+                            VpnRuntimeState.addLog(
+                                "success",
+                                "Экстренный обход Telegram (TG WS Proxy 🇷🇺) активен (${wsRtt ?: "—"} мс)."
+                            )
+                            startWatchdogLoop(verified)
+                            return
+                        } else {
+                            failedIdsInSession.add(TgWsProxyBridge.TG_WS_SERVER_ID)
+                            DiagnosticLogger.warn(
+                                LogCategory.TG_WS,
+                                "Экстренный TG WS Proxy не ответил на WebSocket handshake Telegram"
+                            )
+                            VpnRuntimeState.addLog(
+                                "error",
+                                "Экстренный TG WS Proxy не ответил (Telegram WebSocket недоступен)."
+                            )
+                        }
+                    } else {
+                        failedIdsInSession.add(TgWsProxyBridge.TG_WS_SERVER_ID)
+                    }
+                }
+                else -> Unit
             }
         }
 
         // Phase 3: Nothing works -> full disconnect + high-priority Android alert
         if (settings.autoDisconnectWhenEmpty) {
-            val cutoffText = if (byeDpiEnabled && byeDpiAttemptedOrFailed) {
-                "Нет рабочих VPN-серверов, и экстренный режим ByeDPI не ответил (Telegram и Google недоступны). VPN полностью отключён."
+            val cutoffText = if (attemptedEmergencyLabels.isNotEmpty()) {
+                val modes = attemptedEmergencyLabels.joinToString(" и ")
+                "Нет рабочих VPN-серверов, и экстренный режим ($modes) не ответил. VPN полностью отключён."
             } else {
                 "Рабочие VPN-конфиги не найдены (Telegram и Google недоступны ни через один сервер). VPN полностью отключён."
             }
@@ -691,6 +861,23 @@ class RuFlowVpnService : VpnService() {
         } else {
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
             VpnRuntimeState.addLog("error", "Рабочие альтернативные серверы не найдены; автоотключение выключено в настройках.")
+        }
+    }
+
+    private fun resolveEmergencyFailoverOrder(settings: WatchdogSettings): List<VpnProtocol> {
+        if (!settings.experimentalFeaturesEnabled) return emptyList()
+        val hasByeDpi = settings.byeDpiEmergencyEnabled
+        val hasTgWs = settings.tgWsProxyEnabled
+        return when {
+            hasByeDpi && hasTgWs -> when (settings.emergencyFallbackPriority) {
+                EmergencyFallbackPriority.BYEDPI_FIRST -> listOf(VpnProtocol.BYEDPI, VpnProtocol.TG_WS_PROXY)
+                EmergencyFallbackPriority.TG_WS_FIRST -> listOf(VpnProtocol.TG_WS_PROXY, VpnProtocol.BYEDPI)
+                EmergencyFallbackPriority.BYEDPI_ONLY -> listOf(VpnProtocol.BYEDPI)
+                EmergencyFallbackPriority.TG_WS_ONLY -> listOf(VpnProtocol.TG_WS_PROXY)
+            }
+            hasByeDpi -> listOf(VpnProtocol.BYEDPI)
+            hasTgWs -> listOf(VpnProtocol.TG_WS_PROXY)
+            else -> emptyList()
         }
     }
 
@@ -702,6 +889,7 @@ class RuFlowVpnService : VpnService() {
         watchdogJob = null
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
+        TgWsProxyBridge.stop()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
