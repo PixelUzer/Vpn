@@ -349,6 +349,10 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(qsTilesContent, /class VpnToggleTileService : TileService/);
   assert.match(qsTilesContent, /class VpnPauseTileService : TileService/);
   assert.match(qsTilesContent, /QuickSettingsTileUpdater/);
+  assert.match(qsTilesContent, /hydrateLightweightForTile/);
+  assert.match(qsTilesContent, /onTileAdded/);
+  assert.match(qsTilesContent, /startVpnFromTile/);
+  assert.doesNotMatch(qsTilesContent, /STATE_UNAVAILABLE/);
   assert.match(manifestContent, /VpnToggleTileService/);
   assert.match(manifestContent, /VpnPauseTileService/);
   assert.match(manifestContent, /BIND_QUICK_SETTINGS_TILE/);

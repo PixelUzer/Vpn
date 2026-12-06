@@ -70,11 +70,11 @@ object VpnRuntimeState {
     var watchdogSettings: WatchdogSettings = WatchdogSettings()
 
     /**
-     * Hydrates persisted servers, last selected server, Watchdog/pause settings,
-     * and installed Russian/Android Auto/custom bypass apps directly from disk.
-     * Critical for Android Always-On VPN auto-start after device reboot when MainActivity has not opened yet!
+     * Fast (<2ms), Main-Thread-safe hydration for Quick Settings Tiles.
+     * Reads only SharedPreferences (settings, saved servers, active server) and NEVER runs
+     * PackageManager queries so Android SystemUI never stalls or greys out QS tiles.
      */
-    fun hydrateFromStorage(context: Context) {
+    fun hydrateLightweightForTile(context: Context) {
         val loadedSettings = SubscriptionParser.loadWatchdogSettings(context)
         watchdogSettings = loadedSettings
 
@@ -90,10 +90,6 @@ object VpnRuntimeState {
             }
             if (combined.isNotEmpty()) {
                 serverPool = combined
-                DiagnosticLogger.info(
-                    LogCategory.VPN,
-                    "Автозагрузка из памяти: восстановлено ${combined.size} серверов"
-                )
             }
         }
 
@@ -104,6 +100,22 @@ object VpnRuntimeState {
             if (restored != null) {
                 _activeServer.value = restored
             }
+        }
+    }
+
+    /**
+     * Hydrates persisted servers, last selected server, Watchdog/pause settings,
+     * and installed Russian/Android Auto/custom bypass apps directly from disk.
+     * Critical for Android Always-On VPN auto-start after device reboot when MainActivity has not opened yet!
+     */
+    fun hydrateFromStorage(context: Context) {
+        val wasEmpty = serverPool.isEmpty()
+        hydrateLightweightForTile(context)
+        if (wasEmpty && serverPool.isNotEmpty()) {
+            DiagnosticLogger.info(
+                LogCategory.VPN,
+                "Автозагрузка из памяти: восстановлено ${serverPool.size} серверов"
+            )
         }
 
         if (bypassedPackages.isEmpty()) {

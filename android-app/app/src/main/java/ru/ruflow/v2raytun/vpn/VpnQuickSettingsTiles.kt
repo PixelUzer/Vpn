@@ -9,6 +9,13 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import ru.ruflow.v2raytun.MainActivity
 import ru.ruflow.v2raytun.core.DiagnosticLogger
 import ru.ruflow.v2raytun.model.ConnectionState
@@ -19,35 +26,127 @@ import java.util.Locale
 
 object QuickSettingsTileUpdater {
     fun requestUpdateAll(context: Context) {
+        val appCtx = context.applicationContext
         runCatching {
             TileService.requestListeningState(
-                context,
-                ComponentName(context, VpnToggleTileService::class.java)
+                appCtx,
+                ComponentName(appCtx, VpnToggleTileService::class.java)
             )
         }
         runCatching {
             TileService.requestListeningState(
-                context,
-                ComponentName(context, VpnPauseTileService::class.java)
+                appCtx,
+                ComponentName(appCtx, VpnPauseTileService::class.java)
             )
         }
     }
 }
 
+private fun TileService.openMainActivityFromTile(autoConnect: Boolean, requestCode: Int) {
+    val intent = Intent(this, MainActivity::class.java).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (autoConnect) putExtra(MainActivity.EXTRA_AUTO_CONNECT, true)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val pi = PendingIntent.getActivity(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        startActivityAndCollapse(pi)
+    } else {
+        @Suppress("DEPRECATION")
+        startActivityAndCollapse(intent)
+    }
+}
+
+private fun TileService.applyTileAppearance(state: Int, label: String, subtitle: String) {
+    val tile = qsTile ?: return
+    // Guarantee tiles are always ACTIVE or INACTIVE (never gray/unclickable)
+    tile.state = if (state == Tile.STATE_ACTIVE) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+    tile.label = label
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        tile.subtitle = subtitle
+    }
+    tile.updateTile()
+}
+
+private fun TileService.startVpnFromTile(
+    tileName: String,
+    requestCode: Int
+): Boolean {
+    val prepareIntent = runCatching { VpnService.prepare(this) }.getOrNull()
+    if (prepareIntent != null) {
+        DiagnosticLogger.info(LogCategory.VPN, "Quick Settings ($tileName): требуется разрешение VPN, открываю приложение")
+        openMainActivityFromTile(autoConnect = true, requestCode = requestCode)
+        return false
+    }
+
+    if (VpnRuntimeState.serverPool.isEmpty()) {
+        DiagnosticLogger.warn(LogCategory.VPN, "Quick Settings ($tileName): нет серверов, открываю приложение")
+        openMainActivityFromTile(autoConnect = false, requestCode = requestCode + 1)
+        return false
+    }
+
+    DiagnosticLogger.info(LogCategory.VPN, "Quick Settings ($tileName): запуск VPN")
+    val startIntent = Intent(this, RuFlowVpnService::class.java).apply {
+        action = RuFlowVpnService.ACTION_START
+    }
+    return runCatching {
+        ContextCompat.startForegroundService(this, startIntent)
+        true
+    }.onFailure { err ->
+        DiagnosticLogger.error(LogCategory.VPN, "Ошибка запуска VPN из Quick Settings ($tileName): ${err.message}", err)
+    }.getOrDefault(false)
+}
+
 /**
  * Quick Settings Tile #1: Full VPN ON / Full VPN OFF.
+ * Always ACTIVE or INACTIVE (never gray/disabled) and observes VpnRuntimeState live while the QS shade is open.
  */
 class VpnToggleTileService : TileService() {
 
+    private var observeJob: Job? = null
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        VpnRuntimeState.hydrateLightweightForTile(this)
+        renderTileState()
+    }
+
     override fun onStartListening() {
         super.onStartListening()
-        VpnRuntimeState.hydrateFromStorage(this)
+        VpnRuntimeState.hydrateLightweightForTile(this)
         renderTileState()
+        observeJob?.cancel()
+        observeJob = tileScope.launch {
+            combine(
+                VpnRuntimeState.connectionState,
+                VpnRuntimeState.activeServer,
+                VpnRuntimeState.pauseResumeAtMillis
+            ) { _, _, _ -> Unit }.collect {
+                renderTileState()
+            }
+        }
+    }
+
+    override fun onStopListening() {
+        observeJob?.cancel()
+        observeJob = null
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        observeJob?.cancel()
+        tileScope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        VpnRuntimeState.hydrateFromStorage(this)
+        VpnRuntimeState.hydrateLightweightForTile(this)
         val state = VpnRuntimeState.connectionState.value
         val isActive = state == ConnectionState.CONNECTED ||
             state == ConnectionState.CONNECTING ||
@@ -58,60 +157,48 @@ class VpnToggleTileService : TileService() {
             val stopIntent = Intent(this, RuFlowVpnService::class.java).apply {
                 action = RuFlowVpnService.ACTION_STOP
             }
-            runCatching { startService(stopIntent) }
-            updateTileAppearance(
+            val stopped = runCatching {
+                startService(stopIntent)
+                true
+            }.getOrDefault(false)
+            if (!stopped) {
+                VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED)
+                QuickSettingsTileUpdater.requestUpdateAll(this)
+            }
+            applyTileAppearance(
                 state = Tile.STATE_INACTIVE,
                 label = "Экстремистов.net",
-                subtitle = "Отключение..."
+                subtitle = "Отключён"
             )
             return
         }
 
-        // Check if system VPN consent is already granted
-        val prepareIntent = runCatching { VpnService.prepare(this) }.getOrNull()
-        if (prepareIntent != null) {
-            DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Вкл/Выкл): требуется разрешение VPN, открываю приложение")
-            openMainActivityForConsent()
-            return
+        if (startVpnFromTile(tileName = "Вкл/Выкл", requestCode = 401)) {
+            applyTileAppearance(
+                state = Tile.STATE_ACTIVE,
+                label = "Экстремистов.net",
+                subtitle = "Подключение..."
+            )
+        } else {
+            renderTileState()
         }
-
-        if (VpnRuntimeState.serverPool.isEmpty()) {
-            DiagnosticLogger.warn(LogCategory.VPN, "Quick Settings (Вкл/Выкл): нет серверов, открываю приложение")
-            openMainActivityForConsent(autoConnect = false)
-            return
-        }
-
-        DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Вкл/Выкл): запуск VPN")
-        val startIntent = Intent(this, RuFlowVpnService::class.java).apply {
-            action = RuFlowVpnService.ACTION_START
-        }
-        runCatching {
-            ContextCompat.startForegroundService(this, startIntent)
-        }.onFailure { err ->
-            DiagnosticLogger.error(LogCategory.VPN, "Ошибка запуска VPN из Quick Settings: ${err.message}", err)
-        }
-        updateTileAppearance(
-            state = Tile.STATE_ACTIVE,
-            label = "Экстремистов.net",
-            subtitle = "Подключение..."
-        )
     }
 
     private fun renderTileState() {
         val state = VpnRuntimeState.connectionState.value
         val activeServer = VpnRuntimeState.activeServer.value
         when (state) {
-            ConnectionState.CONNECTED -> updateTileAppearance(
+            ConnectionState.CONNECTED -> applyTileAppearance(
                 state = Tile.STATE_ACTIVE,
                 label = "Экстремистов.net",
                 subtitle = activeServer?.name ?: "Подключён"
             )
-            ConnectionState.CONNECTING -> updateTileAppearance(
+            ConnectionState.CONNECTING -> applyTileAppearance(
                 state = Tile.STATE_ACTIVE,
                 label = "Экстремистов.net",
                 subtitle = "Подключение..."
             )
-            ConnectionState.SWITCHING -> updateTileAppearance(
+            ConnectionState.SWITCHING -> applyTileAppearance(
                 state = Tile.STATE_ACTIVE,
                 label = "Экстремистов.net",
                 subtitle = "Автосмена..."
@@ -124,71 +211,76 @@ class VpnToggleTileService : TileService() {
                 } else {
                     "На паузе"
                 }
-                updateTileAppearance(
+                applyTileAppearance(
                     state = Tile.STATE_INACTIVE,
                     label = "Экстремистов.net",
                     subtitle = subtitle
                 )
             }
-            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> updateTileAppearance(
+            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> applyTileAppearance(
                 state = Tile.STATE_INACTIVE,
                 label = "Экстремистов.net",
                 subtitle = "Отключён"
             )
         }
     }
-
-    private fun updateTileAppearance(state: Int, label: String, subtitle: String) {
-        val tile = qsTile ?: return
-        tile.state = state
-        tile.label = label
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = subtitle
-        }
-        tile.updateTile()
-    }
-
-    private fun openMainActivityForConsent(autoConnect: Boolean = true) {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            if (autoConnect) putExtra(MainActivity.EXTRA_AUTO_CONNECT, true)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
-                this,
-                401,
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            startActivityAndCollapse(pi)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
-        }
-    }
 }
 
 /**
- * Quick Settings Tile #2: Pause VPN for the configured duration from Settings
- * (or resume immediately when already paused).
+ * Quick Settings Tile #2: Timed Pause / Smart Start VPN.
+ * - VPN ON -> tile is LIT (STATE_ACTIVE). Tap turns tile DIM (STATE_INACTIVE) and starts the configured pause timer.
+ * - Pause timer ends & VPN restarts -> tile automatically lights back up (STATE_ACTIVE).
+ * - VPN OFF without timer (DISCONNECTED / FAILED_CUTOFF) -> tile is DIM & clickable (STATE_INACTIVE); tap starts VPN normally.
+ * - Tap while already PAUSED -> cancels timer and starts VPN immediately.
  */
 class VpnPauseTileService : TileService() {
 
+    private var observeJob: Job? = null
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    override fun onTileAdded() {
+        super.onTileAdded()
+        VpnRuntimeState.hydrateLightweightForTile(this)
+        renderTileState()
+    }
+
     override fun onStartListening() {
         super.onStartListening()
-        VpnRuntimeState.hydrateFromStorage(this)
+        VpnRuntimeState.hydrateLightweightForTile(this)
         renderTileState()
+        observeJob?.cancel()
+        observeJob = tileScope.launch {
+            combine(
+                VpnRuntimeState.connectionState,
+                VpnRuntimeState.activeServer,
+                VpnRuntimeState.pauseResumeAtMillis
+            ) { _, _, _ -> Unit }.collect {
+                renderTileState()
+            }
+        }
+    }
+
+    override fun onStopListening() {
+        observeJob?.cancel()
+        observeJob = null
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        observeJob?.cancel()
+        tileScope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        VpnRuntimeState.hydrateFromStorage(this)
+        VpnRuntimeState.hydrateLightweightForTile(this)
         val state = VpnRuntimeState.connectionState.value
         val pauseMinutes = VpnRuntimeState.watchdogSettings.pauseDurationMinutes.coerceIn(1, 720)
 
         when (state) {
             ConnectionState.CONNECTED, ConnectionState.CONNECTING, ConnectionState.SWITCHING -> {
-                DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Пауза): пауза VPN на $pauseMinutes мин")
+                DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Пауза): отключение VPN на $pauseMinutes мин")
                 val pauseIntent = Intent(this, RuFlowVpnService::class.java).apply {
                     action = RuFlowVpnService.ACTION_PAUSE_15M
                 }
@@ -197,31 +289,26 @@ class VpnPauseTileService : TileService() {
                 }.onFailure { err ->
                     DiagnosticLogger.error(LogCategory.VPN, "Ошибка паузы VPN из Quick Settings: ${err.message}", err)
                 }
-                updateTileAppearance(
-                    state = Tile.STATE_ACTIVE,
-                    label = "Пауза VPN",
-                    subtitle = "На $pauseMinutes мин"
-                )
-            }
-            ConnectionState.PAUSED -> {
-                DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Пауза): досрочное включение VPN")
-                val resumeIntent = Intent(this, RuFlowVpnService::class.java).apply {
-                    action = RuFlowVpnService.ACTION_START
-                }
-                runCatching {
-                    ContextCompat.startForegroundService(this, resumeIntent)
-                }.onFailure { err ->
-                    DiagnosticLogger.error(LogCategory.VPN, "Ошибка возобновления VPN из Quick Settings: ${err.message}", err)
-                }
-                updateTileAppearance(
+                applyTileAppearance(
                     state = Tile.STATE_INACTIVE,
                     label = "Пауза VPN",
-                    subtitle = "Включение..."
+                    subtitle = "Пауза на $pauseMinutes мин"
                 )
             }
-            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> {
-                // VPN is already fully off; refresh unavailable state clearly
-                renderTileState()
+            ConnectionState.PAUSED, ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> {
+                val started = startVpnFromTile(
+                    tileName = if (state == ConnectionState.PAUSED) "Пауза · старт" else "Пауза · запуск VPN",
+                    requestCode = 403
+                )
+                if (started) {
+                    applyTileAppearance(
+                        state = Tile.STATE_ACTIVE,
+                        label = "Пауза VPN",
+                        subtitle = "Подключение..."
+                    )
+                } else {
+                    renderTileState()
+                }
             }
         }
     }
@@ -231,44 +318,40 @@ class VpnPauseTileService : TileService() {
         val pauseMinutes = VpnRuntimeState.watchdogSettings.pauseDurationMinutes.coerceIn(1, 720)
 
         when (state) {
+            ConnectionState.CONNECTED -> applyTileAppearance(
+                state = Tile.STATE_ACTIVE,
+                label = "Пауза VPN",
+                subtitle = "Пауза на $pauseMinutes мин"
+            )
+            ConnectionState.CONNECTING -> applyTileAppearance(
+                state = Tile.STATE_ACTIVE,
+                label = "Пауза VPN",
+                subtitle = "Подключение..."
+            )
+            ConnectionState.SWITCHING -> applyTileAppearance(
+                state = Tile.STATE_ACTIVE,
+                label = "Пауза VPN",
+                subtitle = "Автосмена..."
+            )
             ConnectionState.PAUSED -> {
                 val resumeAt = VpnRuntimeState.pauseResumeAtMillis.value
                 val subtitle = if (resumeAt != null) {
                     val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resumeAt))
-                    "До $time"
+                    "Пауза до $time"
                 } else {
-                    "На $pauseMinutes мин"
+                    "Пауза $pauseMinutes мин"
                 }
-                updateTileAppearance(
-                    state = Tile.STATE_ACTIVE,
+                applyTileAppearance(
+                    state = Tile.STATE_INACTIVE,
                     label = "Пауза VPN",
                     subtitle = subtitle
                 )
             }
-            ConnectionState.CONNECTED, ConnectionState.CONNECTING, ConnectionState.SWITCHING -> {
-                updateTileAppearance(
-                    state = Tile.STATE_INACTIVE,
-                    label = "Пауза VPN",
-                    subtitle = "На $pauseMinutes мин"
-                )
-            }
-            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> {
-                updateTileAppearance(
-                    state = Tile.STATE_UNAVAILABLE,
-                    label = "Пауза VPN",
-                    subtitle = "VPN выкл · ${pauseMinutes}м"
-                )
-            }
+            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> applyTileAppearance(
+                state = Tile.STATE_INACTIVE,
+                label = "Пауза VPN",
+                subtitle = "Отключён"
+            )
         }
-    }
-
-    private fun updateTileAppearance(state: Int, label: String, subtitle: String) {
-        val tile = qsTile ?: return
-        tile.state = state
-        tile.label = label
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = subtitle
-        }
-        tile.updateTile()
     }
 }
