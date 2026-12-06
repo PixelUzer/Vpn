@@ -1260,7 +1260,7 @@ private fun WatchdogSettingsTab(
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )
-                    SettingsToggleRow(
+                    SettingSwitchRow(
                         title = "Включить экспериментальные функции",
                         checked = settings.experimentalFeaturesEnabled,
                         onCheckedChange = { enabled ->
@@ -1275,7 +1275,7 @@ private fun WatchdogSettingsTab(
 
                     if (settings.experimentalFeaturesEnabled) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        SettingsToggleRow(
+                        SettingSwitchRow(
                             title = "Экстренный режим ByeDPI (обход DPI без VPN)",
                             checked = settings.byeDpiEmergencyEnabled,
                             onCheckedChange = { enabled ->
