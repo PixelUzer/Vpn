@@ -52,6 +52,46 @@ jobs:
             "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
           ls -lh android-app/app/src/main/assets/
 
+      - name: Download native ByeDPI library (romanvht/ByeByeDPI / hufrea/byedpi)
+        run: |
+          mkdir -p android-app/app/src/main/jniLibs/arm64-v8a android-app/app/src/main/jniLibs/armeabi-v7a
+          BYEDPI_TMP="${{ runner.temp }}/byedpi-release"
+          mkdir -p "$BYEDPI_TMP"
+
+          download_and_extract_byedpi() {
+            local repo="$1"
+            echo "Fetching latest APK release from $repo..."
+            local apk_url
+            apk_url=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" \
+              | jq -r '([.assets[] | select(.name | endswith(".apk"))] | (map(select(.name | ascii_downcase | contains("universal"))) + map(select(.name | ascii_downcase | contains("arm64"))) + .)[0].browser_download_url) // empty' || true)
+            if [ -z "$apk_url" ]; then
+              echo "No APK asset found in $repo"
+              return 1
+            fi
+            echo "Downloading $apk_url"
+            curl -fL --retry 3 --retry-delay 3 -o "$BYEDPI_TMP/byedpi.apk" "$apk_url" || return 1
+            unzip -o "$BYEDPI_TMP/byedpi.apk" "lib/*/libbyedpi.so" -d "$BYEDPI_TMP/extracted" >/dev/null 2>&1 || return 1
+            local copied=0
+            for abi in arm64-v8a armeabi-v7a; do
+              if [ -f "$BYEDPI_TMP/extracted/lib/$abi/libbyedpi.so" ]; then
+                cp "$BYEDPI_TMP/extracted/lib/$abi/libbyedpi.so" "android-app/app/src/main/jniLibs/$abi/libbyedpi.so"
+                copied=1
+              fi
+            done
+            [ "$copied" -eq 1 ]
+          }
+
+          if download_and_extract_byedpi "romanvht/ByeByeDPI"; then
+            echo "Bundled native libbyedpi.so from romanvht/ByeByeDPI"
+          elif download_and_extract_byedpi "dovecoteescapee/ByeDPIAndroid"; then
+            echo "Bundled native libbyedpi.so from dovecoteescapee/ByeDPIAndroid"
+          else
+            echo "WARNING: Could not fetch libbyedpi.so — APK will use built-in Xray TLS-fragment fallback"
+          fi
+
+          ls -lh android-app/app/src/main/jniLibs/*/libbyedpi.so 2>/dev/null || true
+          nm -D android-app/app/src/main/jniLibs/arm64-v8a/libbyedpi.so 2>/dev/null | grep -i "ByeDpiProxy" || true
+
       - name: Setup Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -145,7 +185,8 @@ jobs:
             - Нативная поддержка протокола **Hysteria2** (`hysteria2://` / `hy2://`), VLESS, VMess, Trojan, Shadowsocks через Xray-core v26 + встроенные `geoip.dat` и `geosite.dat`
             - Настройка приоритета автопереключения (серверы РФ/Москва в самый конец очереди при сбое без изменения основного списка) и выбор времени паузы VPN из уведомления
             - Корректный автозапуск Always-On VPN после перезагрузки телефона
-            - Автообход установленных российских приложений, **Android Auto** и пользовательских приложений + российских сайтов (`.ru`, `.рф`, `.su`, `.moscow`, `geosite:category-ru`, `geoip:ru`)
+            - Автообход установленных российских приложений, **Android Auto**, приложений умного дома (Tuya, Camelion, Google Home, SmartThings) и российских сайтов (`.ru`, `.рф`, `.su`, `.moscow`, `geosite:category-ru`, `geoip:ru`)
+            - **Экспериментальный экстренный режим ByeDPI / ByeByeDPI** (скрыт по умолчанию в Настройках → «Экспериментальные функции»): обход DPI без рабочего VPN-сервера, закреплён выше всех конфигов с флагом 🇷🇺, не грузит фон в простое и активируется в автопереборе только если не работает ни один другой сервер
           files: |
             dist-apk/ekstremistov-net-android16.apk
             dist-apk/ekstremistov-net-android16-debug.apk

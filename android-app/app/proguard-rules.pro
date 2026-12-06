@@ -1,0 +1,3 @@
+-keep class io.github.romanvht.byedpi.core.** { *; }
+-keep class io.github.dovecoteescapee.byedpi.core.** { *; }
+-keep class libv2ray.** { *; }

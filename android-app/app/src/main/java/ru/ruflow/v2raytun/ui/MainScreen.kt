@@ -96,8 +96,10 @@ import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.RussianApp
 import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.ThemeMode
+import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.model.WatchdogSettings
+import ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge
 import ru.ruflow.v2raytun.ui.theme.AmberWarning
 import ru.ruflow.v2raytun.ui.theme.CrimsonCutoff
 import ru.ruflow.v2raytun.ui.theme.EmeraldConnected
@@ -534,9 +536,14 @@ private fun HomeServersTab(
                     )
                     if (activeServer != null) {
                         Spacer(modifier = Modifier.height(4.dp))
-                        val pingText = activeServer.latencyMs?.let { "$it мс" } ?: "не проверен"
+                        val subtitleText = if (activeServer.protocol == VpnProtocol.BYEDPI) {
+                            "ByeDPI · Локальный обход DPI (без VPN-сервера)"
+                        } else {
+                            val pingText = activeServer.latencyMs?.let { "$it мс" } ?: "не проверен"
+                            "${activeServer.protocol.label} · ${activeServer.host} · $pingText"
+                        }
                         Text(
-                            text = "${activeServer.protocol.label} · ${activeServer.host} · $pingText",
+                            text = subtitleText,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -672,13 +679,18 @@ private fun V2RayNgServerCard(
     onPingSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val isByeDpi = server.protocol == VpnProtocol.BYEDPI
     // Classic v2rayNG profile card with crisp Material 3 surface + left selection accent bar
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) EmeraldConnected else MaterialTheme.colorScheme.outlineVariant
+            color = when {
+                isSelected -> EmeraldConnected
+                isByeDpi -> MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -695,7 +707,13 @@ private fun V2RayNgServerCard(
                 modifier = Modifier
                     .width(5.dp)
                     .fillMaxHeight()
-                    .background(if (isSelected) EmeraldConnected else Color.Transparent)
+                    .background(
+                        when {
+                            isSelected -> EmeraldConnected
+                            isByeDpi -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                            else -> Color.Transparent
+                        }
+                    )
             )
 
             Row(
@@ -714,9 +732,13 @@ private fun V2RayNgServerCard(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${server.protocol.label} · ${server.host}:${server.port}",
+                        text = if (isByeDpi) {
+                            "ByeDPI · Локальный обход DPI (без VPN · 0% в фоне)"
+                        } else {
+                            "${server.protocol.label} · ${server.host}:${server.port}"
+                        },
                         fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = if (isByeDpi) FontFamily.Default else FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -727,11 +749,14 @@ private fun V2RayNgServerCard(
 
                 val latencyLabel = when {
                     server.status == ServerStatus.FAILED -> "Сбой"
+                    isByeDpi && server.latencyMs != null -> "${server.latencyMs} мс"
+                    isByeDpi -> "Экстренный"
                     server.latencyMs != null -> "${server.latencyMs} мс"
                     else -> "—"
                 }
                 val latencyColor = when {
                     server.status == ServerStatus.FAILED -> CrimsonCutoff
+                    isByeDpi -> if (isSelected) EmeraldConnected else MaterialTheme.colorScheme.primary
                     server.latencyMs != null && server.latencyMs < 120 -> EmeraldConnected
                     server.latencyMs != null -> AmberWarning
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -744,9 +769,9 @@ private fun V2RayNgServerCard(
                 } else {
                     Text(
                         text = latencyLabel,
-                        fontSize = 13.sp,
+                        fontSize = if (isByeDpi && server.latencyMs == null && server.status != ServerStatus.FAILED) 11.sp else 13.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = if (isByeDpi && server.latencyMs == null) FontFamily.Default else FontFamily.Monospace,
                         color = latencyColor
                     )
                 }
@@ -761,22 +786,24 @@ private fun V2RayNgServerCard(
                     )
                 }
 
-                IconButton(onClick = onPingSingle, enabled = !isTesting, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Speed,
-                        contentDescription = "Проверить сервер через Xray",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+                if (!isByeDpi) {
+                    IconButton(onClick = onPingSingle, enabled = !isTesting, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = "Проверить сервер через Xray",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
 
-                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Удалить профиль",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Удалить профиль",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1203,6 +1230,113 @@ private fun WatchdogSettingsTab(
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Text("ОК")
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "experimental_features_card") {
+            var byeDpiArgsInput by remember(settings.byeDpiCmdArgs) {
+                mutableStateOf(settings.byeDpiCmdArgs)
+            }
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (settings.experimentalFeaturesEnabled) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Экспериментальные функции",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    SettingsToggleRow(
+                        title = "Включить экспериментальные функции",
+                        checked = settings.experimentalFeaturesEnabled,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings(settings.copy(experimentalFeaturesEnabled = enabled))
+                        }
+                    )
+                    Text(
+                        text = "По умолчанию экспериментальные модули скрыты и отключены.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (settings.experimentalFeaturesEnabled) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SettingsToggleRow(
+                            title = "Экстренный режим ByeDPI (обход DPI без VPN)",
+                            checked = settings.byeDpiEmergencyEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings(settings.copy(byeDpiEmergencyEnabled = enabled))
+                            }
+                        )
+                        Text(
+                            text = "Интеграция ByeDPI / ByeByeDPI: позволяет открывать заблокированные ресурсы без рабочего VPN-конфига или подписки. Добавляется в список серверов всегда выше остальных с флагом 🇷🇺. В фоне при неактивности не запускается и не грузит систему; при автопереборе включается ТОЛЬКО если не работает ни один другой сервер. Если не отвечает и ByeDPI — VPN полностью отключается с уведомлением.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (settings.byeDpiEmergencyEnabled) {
+                            Text(
+                                text = "Стратегия обхода DPI (ciadpi):",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            ByeDpiCoreBridge.PRESETS.chunked(2).forEach { rowPresets ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    rowPresets.forEach { (label, args) ->
+                                        FilterChip(
+                                            selected = settings.byeDpiCmdArgs.trim() == args,
+                                            onClick = {
+                                                byeDpiArgsInput = args
+                                                onUpdateSettings(settings.copy(byeDpiCmdArgs = args))
+                                            },
+                                            label = { Text(label, fontSize = 12.sp, maxLines = 1) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = byeDpiArgsInput,
+                                    onValueChange = { byeDpiArgsInput = it },
+                                    label = { Text("Аргументы ByeDPI", fontSize = 12.sp) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = {
+                                        val clean = byeDpiArgsInput.trim().ifBlank { ByeDpiCoreBridge.DEFAULT_ARGS }
+                                        byeDpiArgsInput = clean
+                                        onUpdateSettings(settings.copy(byeDpiCmdArgs = clean))
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("ОК")
+                                }
+                            }
                         }
                     }
                 }

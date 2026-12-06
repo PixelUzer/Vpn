@@ -8,7 +8,8 @@ enum class VpnProtocol(val label: String) {
     TROJAN("Trojan"),
     SHADOWSOCKS("Shadowsocks"),
     HYSTERIA2("Hysteria2"),
-    AMNEZIA_WG("AmneziaWG")
+    AMNEZIA_WG("AmneziaWG"),
+    BYEDPI("ByeDPI")
 }
 
 enum class ServerStatus {
@@ -124,7 +125,10 @@ data class WatchdogSettings(
     val timeoutMs: Int = 2500,
     val autoDisconnectWhenEmpty: Boolean = true,
     val deprioritizeRussiaInFailover: Boolean = true,
-    val pauseDurationMinutes: Int = 15
+    val pauseDurationMinutes: Int = 15,
+    val experimentalFeaturesEnabled: Boolean = false,
+    val byeDpiEmergencyEnabled: Boolean = false,
+    val byeDpiCmdArgs: String = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
 )
 
 @Immutable

@@ -32,6 +32,7 @@ import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.ServerStatus
+import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.model.WatchdogLogEntry
 import ru.ruflow.v2raytun.model.WatchdogSettings
@@ -77,13 +78,21 @@ object VpnRuntimeState {
         val loadedSettings = SubscriptionParser.loadWatchdogSettings(context)
         watchdogSettings = loadedSettings
 
+        val byeDpiActive = loadedSettings.experimentalFeaturesEnabled && loadedSettings.byeDpiEmergencyEnabled
+
         if (serverPool.isEmpty()) {
             val savedServers = SubscriptionParser.loadServers(context)
-            if (savedServers.isNotEmpty()) {
-                serverPool = savedServers
+            val combined = if (byeDpiActive) {
+                listOf(ByeDpiCoreBridge.buildByeDpiServer(loadedSettings.byeDpiCmdArgs)) +
+                    savedServers.filterNot { it.protocol == VpnProtocol.BYEDPI }
+            } else {
+                savedServers.filterNot { it.protocol == VpnProtocol.BYEDPI }
+            }
+            if (combined.isNotEmpty()) {
+                serverPool = combined
                 DiagnosticLogger.info(
                     LogCategory.VPN,
-                    "Автозагрузка из памяти: восстановлено ${savedServers.size} серверов"
+                    "Автозагрузка из памяти: восстановлено ${combined.size} серверов"
                 )
             }
         }
@@ -108,11 +117,14 @@ object VpnRuntimeState {
 
     fun selectPreferredInitialServer(
         servers: List<VpnServer>,
-        deprioritizeRussia: Boolean
+        deprioritizeRussia: Boolean = watchdogSettings.deprioritizeRussiaInFailover
     ): VpnServer? {
         if (servers.isEmpty()) return null
-        val nonFailed = servers.filter { it.status != ServerStatus.FAILED }
-        val pool = if (nonFailed.isNotEmpty()) nonFailed else servers
+        // Always prefer real VPN servers over emergency ByeDPI unless no regular VPN server exists
+        val regularServers = servers.filter { it.protocol != VpnProtocol.BYEDPI }
+        val basePool = if (regularServers.isNotEmpty()) regularServers else servers
+        val nonFailed = basePool.filter { it.status != ServerStatus.FAILED }
+        val pool = if (nonFailed.isNotEmpty()) nonFailed else basePool
         return if (deprioritizeRussia) {
             pool.minWithOrNull(
                 compareBy<VpnServer> { RuBypassEngine.isRussiaServer(it) }
@@ -294,6 +306,7 @@ class RuFlowVpnService : VpnService() {
         cancelPauseTimer()
         watchdogJob?.cancel()
         XrayCoreBridge.stopCore()
+        ByeDpiCoreBridge.stop()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         serviceScope.cancel()
@@ -332,8 +345,9 @@ class RuFlowVpnService : VpnService() {
         val serverToResume = resolveStartupTargetServer()
         pausedServer = serverToResume
 
-        // Stop Xray core and close TUN immediately so VPN is completely off during the pause
+        // Stop Xray core, ByeDPI, and close TUN immediately so VPN is completely off during the pause
         XrayCoreBridge.stopCore()
+        ByeDpiCoreBridge.stop()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -373,7 +387,7 @@ class RuFlowVpnService : VpnService() {
         }
     }
 
-    private fun startTunnelForServer(server: VpnServer) {
+    private fun startTunnelForServer(server: VpnServer, startWatchdog: Boolean = true): Boolean {
         try {
             cancelPauseTimer()
             pausedServer = server
@@ -389,10 +403,18 @@ class RuFlowVpnService : VpnService() {
                 )
             )
 
-            // Stop previous Xray core BEFORE closing old TUN interface
+            // Stop previous Xray core and ByeDPI BEFORE closing old TUN interface
             XrayCoreBridge.stopCore()
+            ByeDpiCoreBridge.stop()
             runCatching { vpnInterface?.close() }
             vpnInterface = null
+
+            val isByeDpi = server.protocol == VpnProtocol.BYEDPI
+            val nativeByeDpiReady = if (isByeDpi) {
+                ByeDpiCoreBridge.start(VpnRuntimeState.watchdogSettings.byeDpiCmdArgs)
+            } else {
+                false
+            }
 
             val builder = Builder()
                 .setSession("Экстремистов.net · ${server.name}")
@@ -405,10 +427,10 @@ class RuFlowVpnService : VpnService() {
                 builder.setMetered(false)
             }
 
-            // Exclude our own client from VPN loop so Xray outbound sockets reach the real internet
+            // Exclude our own client from VPN loop so Xray & ByeDPI outbound sockets reach the real internet
             runCatching { builder.addDisallowedApplication(packageName) }
 
-            // Automatically bypass installed Russian apps + Android Auto + user custom apps
+            // Automatically bypass installed Russian apps + Smart Home + Android Auto + user custom apps
             var bypassedCount = 0
             for (pkg in VpnRuntimeState.bypassedPackages) {
                 if (pkg == packageName) continue
@@ -419,7 +441,7 @@ class RuFlowVpnService : VpnService() {
             lastBypassedCount = bypassedCount
             DiagnosticLogger.info(
                 LogCategory.BYPASS,
-                "Split-tunnel применён: обойдено $bypassedCount приложений (РФ + Android Auto + пользовательские)"
+                "Split-tunnel применён: обойдено $bypassedCount приложений (РФ + Умный дом + Android Auto + свои)"
             )
 
             val tun = builder.establish()
@@ -429,14 +451,19 @@ class RuFlowVpnService : VpnService() {
                     "VpnService.Builder.establish() вернул null — проверьте разрешение VPN."
                 )
                 stopVpnInternal("Не удалось создать VPN-интерфейс Android (establish == null).", isOutageCutoff = true)
-                return
+                return false
             }
             vpnInterface = tun
             DiagnosticLogger.info(LogCategory.VPN, "TUN-интерфейс создан (fd=${tun.fd}, mtu=1500, dns=1.1.1.1->xray-dns-out)")
 
-            val configJson = XrayConfigBuilder.buildConfigJson(server, VpnRuntimeState.domainRules)
+            val configJson = XrayConfigBuilder.buildConfigJson(
+                server = server,
+                rules = VpnRuntimeState.domainRules,
+                useLocalByeDpiSocks = nativeByeDpiReady
+            )
             val coreStarted = XrayCoreBridge.saveAndStartCore(this, configJson, tun.fd)
             if (!coreStarted) {
+                ByeDpiCoreBridge.stop()
                 DiagnosticLogger.error(
                     LogCategory.CORE,
                     "Xray core не стартовал для «${server.name}». Проверьте вкладку «Логи»."
@@ -445,14 +472,19 @@ class RuFlowVpnService : VpnService() {
                     "Не удалось запустить ядро Xray для «${server.name}». Подробности на вкладке «Логи».",
                     isOutageCutoff = true
                 )
-                return
+                return false
             }
 
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
             QuickSettingsTileUpdater.requestUpdateAll(this)
+            val modeDetails = if (isByeDpi) {
+                if (nativeByeDpiReady) "ByeDPI (ciadpi 127.0.0.1:${ByeDpiCoreBridge.BYEDPI_PORT})" else "ByeDPI TLS-fragment fallback"
+            } else {
+                server.protocol.label
+            }
             VpnRuntimeState.addLog(
                 "success",
-                "Подключён к «${server.name}» (${server.protocol.label}). В обходе: $bypassedCount прил. · TUN + Xray=ОК"
+                "Подключён к «${server.name}» ($modeDetails). В обходе: $bypassedCount прил. · TUN + Xray=ОК"
             )
 
             updateStatusNotification(
@@ -460,8 +492,12 @@ class RuFlowVpnService : VpnService() {
                 text = "В обходе $bypassedCount прил. · Watchdog TG/Google активен"
             )
 
-            startWatchdogLoop(server)
+            if (startWatchdog) {
+                startWatchdogLoop(server)
+            }
+            return true
         } catch (err: Throwable) {
+            ByeDpiCoreBridge.stop()
             DiagnosticLogger.error(
                 LogCategory.VPN,
                 "Критическая ошибка старта туннеля для «${server.name}»: ${err.javaClass.simpleName}: ${err.message}",
@@ -471,6 +507,7 @@ class RuFlowVpnService : VpnService() {
                 "Ошибка запуска VPN: ${err.message ?: err.javaClass.simpleName}",
                 isOutageCutoff = true
             )
+            return false
         }
     }
 
@@ -542,15 +579,21 @@ class RuFlowVpnService : VpnService() {
         VpnRuntimeState.hydrateFromStorage(this)
         VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING)
         QuickSettingsTileUpdater.requestUpdateAll(this)
-        val deprioritizeRu = VpnRuntimeState.watchdogSettings.deprioritizeRussiaInFailover
+        val settings = VpnRuntimeState.watchdogSettings
+        val deprioritizeRu = settings.deprioritizeRussiaInFailover
         VpnRuntimeState.addLog(
             "warning",
             "$reason — ищу рабочий конфиг через Xray" +
                 if (deprioritizeRu) " (серверы РФ в конце очереди)..." else "..."
         )
 
+        // Phase 1: Try ONLY regular VPN servers first (NEVER ByeDPI while any regular VPN server might work)
         val rawCandidates = VpnRuntimeState.serverPool
-            .filter { it.id !in failedIdsInSession && it.status != ServerStatus.FAILED }
+            .filter {
+                it.protocol != VpnProtocol.BYEDPI &&
+                    it.id !in failedIdsInSession &&
+                    it.status != ServerStatus.FAILED
+            }
 
         // If deprioritizeRussiaInFailover is enabled, move Russia/Moscow servers to the very bottom as last resort
         // WITHOUT modifying the user's main pinged server list order!
@@ -582,11 +625,57 @@ class RuFlowVpnService : VpnService() {
             }
         }
 
-        if (VpnRuntimeState.watchdogSettings.autoDisconnectWhenEmpty) {
-            stopVpnInternal(
-                "Рабочие VPN-конфиги не найдены (Telegram и Google недоступны ни через один сервер). VPN полностью отключён.",
-                isOutageCutoff = true
+        // Phase 2: Emergency ByeDPI fallback — activated ONLY when NO regular VPN servers work at all!
+        val byeDpiEnabled = settings.experimentalFeaturesEnabled && settings.byeDpiEmergencyEnabled
+        var byeDpiAttemptedOrFailed = ByeDpiCoreBridge.BYEDPI_SERVER_ID in failedIdsInSession
+        if (byeDpiEnabled && !byeDpiAttemptedOrFailed) {
+            byeDpiAttemptedOrFailed = true
+            VpnRuntimeState.addLog(
+                "warning",
+                "Рабочие VPN-серверы не найдены — запускаю экстренный режим ByeDPI (🇷🇺)..."
             )
+            val byeDpiServer = ByeDpiCoreBridge.buildByeDpiServer(settings.byeDpiCmdArgs)
+            val started = startTunnelForServer(byeDpiServer, startWatchdog = false)
+            if (started) {
+                delay(2500L)
+                val probe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
+                    checkTelegram = settings.checkTelegram,
+                    checkGoogle = settings.checkGoogle
+                )
+                if (probe.isHealthy(settings.checkTelegram, settings.checkGoogle)) {
+                    val verified = byeDpiServer.copy(
+                        latencyMs = probe.avgLatencyMs,
+                        status = ServerStatus.HEALTHY,
+                        telegramOk = probe.telegramOk,
+                        googleOk = probe.googleOk
+                    )
+                    VpnRuntimeState.setActiveServer(verified)
+                    VpnRuntimeState.addLog(
+                        "success",
+                        "Экстренный режим ByeDPI (🇷🇺) активен и отвечает (${probe.avgLatencyMs ?: "—"} мс)."
+                    )
+                    startWatchdogLoop(verified)
+                    return
+                } else {
+                    failedIdsInSession.add(ByeDpiCoreBridge.BYEDPI_SERVER_ID)
+                    VpnRuntimeState.addLog(
+                        "error",
+                        "Экстренный режим ByeDPI не ответил: TG=${if (probe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (probe.googleOk) "ОК" else "СБОЙ"}."
+                    )
+                }
+            } else {
+                failedIdsInSession.add(ByeDpiCoreBridge.BYEDPI_SERVER_ID)
+            }
+        }
+
+        // Phase 3: Nothing works -> full disconnect + high-priority Android alert
+        if (settings.autoDisconnectWhenEmpty) {
+            val cutoffText = if (byeDpiEnabled && byeDpiAttemptedOrFailed) {
+                "Нет рабочих VPN-серверов, и экстренный режим ByeDPI не ответил (Telegram и Google недоступны). VPN полностью отключён."
+            } else {
+                "Рабочие VPN-конфиги не найдены (Telegram и Google недоступны ни через один сервер). VPN полностью отключён."
+            }
+            stopVpnInternal(cutoffText, isOutageCutoff = true)
         } else {
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
             VpnRuntimeState.addLog("error", "Рабочие альтернативные серверы не найдены; автоотключение выключено в настройках.")
@@ -600,6 +689,7 @@ class RuFlowVpnService : VpnService() {
         watchdogJob?.cancel()
         watchdogJob = null
         XrayCoreBridge.stopCore()
+        ByeDpiCoreBridge.stop()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 

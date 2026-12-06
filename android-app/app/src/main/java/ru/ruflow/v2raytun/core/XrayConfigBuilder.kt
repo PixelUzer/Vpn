@@ -17,7 +17,11 @@ object XrayConfigBuilder {
      * Includes native `tun` inbound (`xray.tun.fd`), DNS hijack on port 53, split RU DNS,
      * and full Russian domain/GeoSite/GeoIP direct bypass rules.
      */
-    fun buildConfigJson(server: VpnServer, rules: List<RuDomainRule>): String {
+    fun buildConfigJson(
+        server: VpnServer,
+        rules: List<RuDomainRule>,
+        useLocalByeDpiSocks: Boolean = true
+    ): String {
         val root = JSONObject()
         val hostIsIp = isIpAddress(server.host)
 
@@ -120,7 +124,7 @@ object XrayConfigBuilder {
 
         // Outbounds: proxy FIRST (default route), then direct, block, and dns-out
         val outbounds = JSONArray().apply {
-            put(buildProxyOutbound(server))
+            put(buildProxyOutbound(server, useLocalByeDpiSocks))
             put(
                 JSONObject().apply {
                     put("tag", "direct")
@@ -224,10 +228,10 @@ object XrayConfigBuilder {
      * Must NOT include `tun` inbound or conflicting ports so multiple probes can run concurrently.
      */
     fun buildDelayTestConfigJson(server: VpnServer): String? {
-        if (server.protocol == VpnProtocol.AMNEZIA_WG) {
+        if (server.protocol == VpnProtocol.AMNEZIA_WG || server.protocol == VpnProtocol.BYEDPI) {
             return null
         }
-        val proxyOutbound = runCatching { buildProxyOutbound(server) }.getOrNull() ?: return null
+        val proxyOutbound = runCatching { buildProxyOutbound(server, useLocalByeDpiSocks = false) }.getOrNull() ?: return null
         return JSONObject().apply {
             put("log", JSONObject().put("loglevel", "none"))
             put(
@@ -240,14 +244,61 @@ object XrayConfigBuilder {
         }.toString()
     }
 
-    private fun buildProxyOutbound(server: VpnServer): JSONObject {
+    private fun buildProxyOutbound(server: VpnServer, useLocalByeDpiSocks: Boolean = true): JSONObject {
         return when (server.protocol) {
             VpnProtocol.VLESS -> buildVlessOutbound(server)
             VpnProtocol.VMESS -> buildVmessOutbound(server)
             VpnProtocol.TROJAN -> buildTrojanOutbound(server)
             VpnProtocol.SHADOWSOCKS -> buildShadowsocksOutbound(server)
             VpnProtocol.HYSTERIA2 -> buildHysteria2Outbound(server)
+            VpnProtocol.BYEDPI -> buildByeDpiOutbound(server, useLocalByeDpiSocks)
             else -> buildVlessOutbound(server)
+        }
+    }
+
+    /**
+     * Emergency ByeDPI outbound:
+     * - When native `libbyedpi.so` (hufrea/byedpi / romanvht/ByeByeDPI) is running locally on 127.0.0.1:10899,
+     *   routes non-RU traffic through the local ByeDPI SOCKS5 desync proxy.
+     * - Otherwise falls back to Xray-core's built-in TLS ClientHello fragmentation (`freedom` + `fragment`).
+     */
+    private fun buildByeDpiOutbound(server: VpnServer, useLocalByeDpiSocks: Boolean): JSONObject {
+        return if (useLocalByeDpiSocks) {
+            JSONObject().apply {
+                put("tag", "proxy")
+                put("protocol", "socks")
+                put(
+                    "settings",
+                    JSONObject().put(
+                        "servers",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("address", server.host.ifBlank { "127.0.0.1" })
+                                put("port", if (server.port in 1..65535) server.port else 10899)
+                            }
+                        )
+                    )
+                )
+            }
+        } else {
+            JSONObject().apply {
+                put("tag", "proxy")
+                put("protocol", "freedom")
+                put(
+                    "settings",
+                    JSONObject().apply {
+                        put("domainStrategy", "UseIP")
+                        put(
+                            "fragment",
+                            JSONObject().apply {
+                                put("packets", "tlshello")
+                                put("length", "1-3")
+                                put("interval", "5-10")
+                            }
+                        )
+                    }
+                )
+            }
         }
     }
 

@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.ServerStatus
+import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
 import java.util.concurrent.atomic.AtomicInteger
@@ -58,6 +59,10 @@ object ServerPinger {
                 googleOk = false,
                 telegramOk = false
             ) to "Нет подключения к интернету"
+        }
+
+        if (server.protocol == VpnProtocol.BYEDPI) {
+            return@withContext server to "Локальный экстренный режим ByeDPI (запускается только при подключении)"
         }
 
         val testConfig = XrayConfigBuilder.buildDelayTestConfigJson(server)
@@ -134,6 +139,13 @@ object ServerPinger {
 
         servers.map { server ->
             async(Dispatchers.IO) {
+                if (server.protocol == VpnProtocol.BYEDPI) {
+                    val checked = checkedCounter.incrementAndGet()
+                    if (checked == total || checked % 5 == 0) {
+                        onProgress(checked, total, healthyCounter.get())
+                    }
+                    return@async server
+                }
                 semaphore.withPermit {
                     val (updated, errMsg) = pingSingleServerReal(context, server, REAL_TEST_URL)
                     val checked = checkedCounter.incrementAndGet()

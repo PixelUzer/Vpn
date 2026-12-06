@@ -370,10 +370,57 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   const workflowContent = fs.readFileSync(workflowPath, 'utf8');
   assert.match(workflowContent, /platforms;android-36/);
   assert.match(workflowContent, /AndroidLibXrayLite\/releases\/latest\/download\/libv2ray\.aar/);
+  assert.match(workflowContent, /romanvht\/ByeByeDPI/);
+  assert.match(workflowContent, /libbyedpi\.so/);
   assert.match(workflowContent, /geoip\.dat/);
   assert.match(workflowContent, /geosite\.dat/);
   assert.match(workflowContent, /ekstremistov-release\.jks\.b64/);
   assert.match(workflowContent, /ruflowVersionCode/);
   assert.match(workflowContent, /gradle assembleRelease assembleDebug/);
   assert.match(workflowContent, /ekstremistov-net-android16\.apk/);
+
+  // ByeDPI / ByeByeDPI emergency mode verification
+  const byeDpiBridgePath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/ByeDpiCoreBridge.kt');
+  const byeDpiRomanPath = path.join(root, 'android-app/app/src/main/java/io/github/romanvht/byedpi/core/ByeDpiProxy.kt');
+  const byeDpiDovecotePath = path.join(root, 'android-app/app/src/main/java/io/github/dovecoteescapee/byedpi/core/ByeDpiProxy.kt');
+  const modelsPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/model/Models.kt');
+  const subParserPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/SubscriptionParser.kt');
+  const proguardPath = path.join(root, 'android-app/app/proguard-rules.pro');
+
+  for (const filePath of [byeDpiBridgePath, byeDpiRomanPath, byeDpiDovecotePath, modelsPath, subParserPath, proguardPath]) {
+    assert.ok(fs.existsSync(filePath), `Missing ByeDPI file: ${filePath}`);
+  }
+
+  const byeDpiBridgeContent = fs.readFileSync(byeDpiBridgePath, 'utf8');
+  assert.match(byeDpiBridgeContent, /BYEDPI_SERVER_ID/);
+  assert.match(byeDpiBridgeContent, /🇷🇺 ByeDPI/);
+  assert.match(byeDpiBridgeContent, /System\.loadLibrary\("byedpi"\)/);
+  assert.match(byeDpiBridgeContent, /jniCreateSocketWithCommandLine/);
+
+  const modelsContent = fs.readFileSync(modelsPath, 'utf8');
+  assert.match(modelsContent, /BYEDPI\("ByeDPI"\)/);
+  assert.match(modelsContent, /experimentalFeaturesEnabled: Boolean = false/);
+  assert.match(modelsContent, /byeDpiEmergencyEnabled: Boolean = false/);
+  assert.match(modelsContent, /byeDpiCmdArgs: String/);
+
+  const subParserContent = fs.readFileSync(subParserPath, 'utf8');
+  assert.match(subParserContent, /experimentalFeaturesEnabled/);
+  assert.match(subParserContent, /byeDpiEmergencyEnabled/);
+  assert.match(subParserContent, /VpnProtocol\.BYEDPI/);
+
+  const proguardContent = fs.readFileSync(proguardPath, 'utf8');
+  assert.match(proguardContent, /io\.github\.romanvht\.byedpi\.core\.\*\*/);
+  assert.match(proguardContent, /io\.github\.dovecoteescapee\.byedpi\.core\.\*\*/);
+
+  assert.match(xrayConfigContent, /buildByeDpiOutbound/);
+  assert.match(xrayConfigContent, /useLocalByeDpiSocks/);
+  assert.match(pingerContent, /VpnProtocol\.BYEDPI/);
+  assert.match(viewModelContent, /applyByeDpiPinning/);
+  assert.match(viewModelContent, /ByeDpiCoreBridge/);
+  assert.match(mainScreenContent, /Экспериментальные функции/);
+  assert.match(mainScreenContent, /Экстренный режим ByeDPI/);
+  assert.match(mainScreenContent, /ByeDpiCoreBridge\.PRESETS/);
+  assert.match(vpnServiceContent, /ByeDpiCoreBridge\.start/);
+  assert.match(vpnServiceContent, /ByeDpiCoreBridge\.stop/);
+  assert.match(vpnServiceContent, /экстренный режим ByeDPI не ответил/);
 });

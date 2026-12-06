@@ -232,6 +232,7 @@ object SubscriptionParser {
     fun saveServers(context: Context, servers: List<VpnServer>) {
         val arr = JSONArray()
         for (s in servers) {
+            if (s.protocol == VpnProtocol.BYEDPI) continue
             arr.put(
                 JSONObject().apply {
                     put("id", s.id)
@@ -310,6 +311,9 @@ object SubscriptionParser {
                 put("autoDisconnectWhenEmpty", settings.autoDisconnectWhenEmpty)
                 put("deprioritizeRussiaInFailover", settings.deprioritizeRussiaInFailover)
                 put("pauseDurationMinutes", settings.pauseDurationMinutes.coerceIn(1, 720))
+                put("experimentalFeaturesEnabled", settings.experimentalFeaturesEnabled)
+                put("byeDpiEmergencyEnabled", settings.byeDpiEmergencyEnabled)
+                put("byeDpiCmdArgs", settings.byeDpiCmdArgs)
             }
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -326,6 +330,7 @@ object SubscriptionParser {
 
         return runCatching {
             val obj = JSONObject(raw)
+            val defaultArgs = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
             WatchdogSettings(
                 enabled = obj.optBoolean("enabled", true),
                 checkTelegram = obj.optBoolean("checkTelegram", true),
@@ -335,7 +340,10 @@ object SubscriptionParser {
                 timeoutMs = obj.optInt("timeoutMs", 2500).coerceIn(500, 15000),
                 autoDisconnectWhenEmpty = obj.optBoolean("autoDisconnectWhenEmpty", true),
                 deprioritizeRussiaInFailover = obj.optBoolean("deprioritizeRussiaInFailover", true),
-                pauseDurationMinutes = obj.optInt("pauseDurationMinutes", 15).coerceIn(1, 720)
+                pauseDurationMinutes = obj.optInt("pauseDurationMinutes", 15).coerceIn(1, 720),
+                experimentalFeaturesEnabled = obj.optBoolean("experimentalFeaturesEnabled", false),
+                byeDpiEmergencyEnabled = obj.optBoolean("byeDpiEmergencyEnabled", false),
+                byeDpiCmdArgs = obj.optString("byeDpiCmdArgs", defaultArgs).ifBlank { defaultArgs }
             )
         }.getOrDefault(WatchdogSettings())
     }

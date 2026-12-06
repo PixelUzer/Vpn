@@ -29,9 +29,11 @@ import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.RussianApp
 import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.ThemeMode
+import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.model.WatchdogLogEntry
 import ru.ruflow.v2raytun.model.WatchdogSettings
+import ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge
 import ru.ruflow.v2raytun.vpn.QuickSettingsTileUpdater
 import ru.ruflow.v2raytun.vpn.RuFlowVpnService
 import ru.ruflow.v2raytun.vpn.VpnRuntimeState
@@ -94,18 +96,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         DiagnosticLogger.init(application)
-        val loadedServers = SubscriptionParser.loadServers(application)
+        val loadedServers = applyByeDpiPinning(
+            SubscriptionParser.loadServers(application),
+            _watchdogSettings.value
+        )
         _servers.value = loadedServers
         VpnRuntimeState.serverPool = loadedServers
         if (VpnRuntimeState.activeServer.value == null && loadedServers.isNotEmpty()) {
             val savedActiveId = SubscriptionParser.loadActiveServerId(application)
             val restored = savedActiveId?.let { id -> loadedServers.firstOrNull { it.id == id } }
-                ?: loadedServers.first()
+                ?: VpnRuntimeState.selectPreferredInitialServer(loadedServers)
             VpnRuntimeState.setActiveServer(restored)
         }
         refreshSelfCheck()
         rescanRussianApps()
         syncRuntimeConfig()
+    }
+
+    private fun applyByeDpiPinning(
+        list: List<VpnServer>,
+        settings: WatchdogSettings = _watchdogSettings.value
+    ): List<VpnServer> {
+        val existingByeDpi = list.firstOrNull {
+            it.protocol == VpnProtocol.BYEDPI || it.id == ByeDpiCoreBridge.BYEDPI_SERVER_ID
+        }
+        val regular = list.filterNot {
+            it.protocol == VpnProtocol.BYEDPI || it.id == ByeDpiCoreBridge.BYEDPI_SERVER_ID
+        }
+        return if (settings.experimentalFeaturesEnabled && settings.byeDpiEmergencyEnabled) {
+            listOf(ByeDpiCoreBridge.buildByeDpiServer(settings.byeDpiCmdArgs, existingByeDpi)) + regular
+        } else {
+            regular
+        }
     }
 
     private fun loadThemeMode(): ThemeMode {
@@ -274,11 +296,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateWatchdogSettings(settings: WatchdogSettings) {
+        val prev = _watchdogSettings.value
         val sanitized = settings.copy(
-            pauseDurationMinutes = settings.pauseDurationMinutes.coerceIn(1, 720)
+            pauseDurationMinutes = settings.pauseDurationMinutes.coerceIn(1, 720),
+            byeDpiCmdArgs = settings.byeDpiCmdArgs.trim().ifBlank { ByeDpiCoreBridge.DEFAULT_ARGS }
         )
+        val wasByeDpiActive = prev.experimentalFeaturesEnabled && prev.byeDpiEmergencyEnabled
+        val isByeDpiActive = sanitized.experimentalFeaturesEnabled && sanitized.byeDpiEmergencyEnabled
+
         _watchdogSettings.value = sanitized
         SubscriptionParser.saveWatchdogSettings(getApplication(), sanitized)
+
+        val pinnedServers = applyByeDpiPinning(_servers.value, sanitized)
+        _servers.value = pinnedServers
+        VpnRuntimeState.serverPool = pinnedServers
+
+        val currentActive = VpnRuntimeState.activeServer.value
+        if (!isByeDpiActive && currentActive?.protocol == VpnProtocol.BYEDPI) {
+            val state = connectionState.value
+            if (state == ConnectionState.CONNECTED || state == ConnectionState.CONNECTING || state == ConnectionState.SWITCHING) {
+                stopVpnService()
+            }
+            val next = VpnRuntimeState.selectPreferredInitialServer(pinnedServers)
+            VpnRuntimeState.setActiveServer(next)
+            SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
+        } else if (isByeDpiActive) {
+            if (currentActive == null) {
+                val next = VpnRuntimeState.selectPreferredInitialServer(pinnedServers)
+                VpnRuntimeState.setActiveServer(next)
+                SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
+            } else if (currentActive.protocol == VpnProtocol.BYEDPI && prev.byeDpiCmdArgs != sanitized.byeDpiCmdArgs) {
+                val updatedByeDpi = pinnedServers.firstOrNull { it.protocol == VpnProtocol.BYEDPI }
+                if (updatedByeDpi != null) {
+                    VpnRuntimeState.setActiveServer(updatedByeDpi)
+                    if (connectionState.value == ConnectionState.CONNECTED) {
+                        startVpnService()
+                    }
+                }
+            }
+        }
+
+        if (wasByeDpiActive != isByeDpiActive) {
+            DiagnosticLogger.info(
+                LogCategory.VPN,
+                if (isByeDpiActive) {
+                    "Экстренный режим ByeDPI включён (закреплён выше всех серверов · 0% нагрузки в фоне)"
+                } else {
+                    "Экстренный режим ByeDPI отключён"
+                }
+            )
+        }
+
         syncRuntimeConfig()
         QuickSettingsTileUpdater.requestUpdateAll(getApplication())
         if (connectionState.value == ConnectionState.CONNECTED) {
@@ -301,12 +369,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteServer(serverId: String) {
-        val updated = _servers.value.filterNot { it.id == serverId }
+        if (serverId == ByeDpiCoreBridge.BYEDPI_SERVER_ID) return
+        val updated = applyByeDpiPinning(_servers.value.filterNot { it.id == serverId })
         _servers.value = updated
         VpnRuntimeState.serverPool = updated
         SubscriptionParser.saveServers(getApplication(), updated)
         if (VpnRuntimeState.activeServer.value?.id == serverId) {
-            val next = updated.firstOrNull()
+            val next = VpnRuntimeState.selectPreferredInitialServer(updated)
             VpnRuntimeState.setActiveServer(next)
             SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
         }
@@ -370,6 +439,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pingSingleServer(server: VpnServer) {
+        if (server.protocol == VpnProtocol.BYEDPI) {
+            _pingSummary.value = "ByeDPI работает локально и не грузит фон; проверка выполняется при включении"
+            return
+        }
         val ctx = getApplication<Application>()
         if (!ServerPinger.hasActiveInternet(ctx)) {
             _pingSummary.value = "Нет подключения к интернету — проверка невозможна"
@@ -378,7 +451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _pingingServerId.value = server.id
             val (tested, errMsg) = ServerPinger.pingSingleServerReal(ctx, server)
-            val updated = _servers.value.map { if (it.id == tested.id) tested else it }
+            val updated = applyByeDpiPinning(_servers.value.map { if (it.id == tested.id) tested else it })
             _servers.value = updated
             VpnRuntimeState.serverPool = updated
             SubscriptionParser.saveServers(ctx, updated)
@@ -403,6 +476,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (_servers.value.isEmpty()) return
 
+        val regularSnapshot = _servers.value.filter { it.protocol != VpnProtocol.BYEDPI }
+        if (regularSnapshot.isEmpty()) {
+            _pingSummary.value = "Нет обычных VPN-серверов для пинга (ByeDPI проверяется при подключении)"
+            return
+        }
+
         val ctx = getApplication<Application>()
         if (!ServerPinger.hasActiveInternet(ctx)) {
             val offlineMsg = "Нет подключения к интернету — реальный Xray-пинг отменён"
@@ -413,16 +492,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         pingJob = viewModelScope.launch {
             _isPinging.value = true
-            val snapshot = _servers.value
-            _pingSummary.value = "Реальный Xray-пинг 0 из ${snapshot.size}..."
+            _pingSummary.value = "Реальный Xray-пинг 0 из ${regularSnapshot.size}..."
             DiagnosticLogger.info(
                 LogCategory.PING,
-                "Старт реального Xray-пинга (measureOutboundDelay) для ${snapshot.size} серверов"
+                "Старт реального Xray-пинга (measureOutboundDelay) для ${regularSnapshot.size} серверов"
             )
             try {
-                val tested = ServerPinger.pingAllServersReal(
+                val testedRegular = ServerPinger.pingAllServersReal(
                     context = ctx,
-                    servers = snapshot,
+                    servers = regularSnapshot,
                     maxConcurrency = 8,
                     onProgress = { checked, total, healthy ->
                         _pingSummary.value = "Проверено $checked из $total · рабочих: $healthy"
@@ -431,23 +509,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     compareBy<VpnServer> { it.status == ServerStatus.FAILED }
                         .thenBy { it.latencyMs ?: Int.MAX_VALUE }
                 )
-                _servers.value = tested
-                VpnRuntimeState.serverPool = tested
-                SubscriptionParser.saveServers(ctx, tested)
+                val finalList = applyByeDpiPinning(testedRegular)
+                _servers.value = finalList
+                VpnRuntimeState.serverPool = finalList
+                SubscriptionParser.saveServers(ctx, finalList)
 
-                val healthy = tested.filter { it.status == ServerStatus.HEALTHY }
+                val healthy = testedRegular.filter { it.status == ServerStatus.HEALTHY }
                 val best = healthy.firstOrNull()?.latencyMs
                 val summary = if (healthy.isNotEmpty()) {
-                    "Рабочих: ${healthy.size} из ${tested.size} · лучший ${best ?: "—"} мс (реальный Xray)"
+                    "Рабочих: ${healthy.size} из ${testedRegular.size} · лучший ${best ?: "—"} мс (реальный Xray)"
                 } else {
-                    "Проверено ${tested.size} · рабочие серверы не найдены"
+                    "Проверено ${testedRegular.size} · рабочие серверы не найдены"
                 }
                 _pingSummary.value = summary
                 DiagnosticLogger.info(LogCategory.PING, summary)
 
                 val activeId = VpnRuntimeState.activeServer.value?.id
                 if (activeId != null) {
-                    tested.firstOrNull { it.id == activeId }?.let { VpnRuntimeState.setActiveServer(it) }
+                    finalList.firstOrNull { it.id == activeId }?.let { VpnRuntimeState.setActiveServer(it) }
                 } else if (healthy.isNotEmpty()) {
                     VpnRuntimeState.setActiveServer(healthy.first())
                 }
@@ -488,7 +567,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _importStatus.value = msg
                     DiagnosticLogger.warn(LogCategory.IMPORT, msg)
                 } else {
-                    val merged = parsed + _servers.value
+                    val existingRegular = _servers.value.filterNot { it.protocol == VpnProtocol.BYEDPI }
+                    val merged = applyByeDpiPinning(parsed + existingRegular)
                     _servers.value = merged
                     VpnRuntimeState.serverPool = merged
                     SubscriptionParser.saveServers(getApplication(), merged)
