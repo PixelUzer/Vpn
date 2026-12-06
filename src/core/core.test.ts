@@ -312,6 +312,7 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(mainScreenContent, /AddCustomAppDialog/);
   assert.match(mainScreenContent, /Серверы в РФ/);
   assert.match(mainScreenContent, /Пауза VPN из уведомления/);
+  assert.doesNotMatch(mainScreenContent, /\$[A-Za-z_][A-Za-z0-9_]*[\u0400-\u04FF]/);
 
   const stringsPath = path.join(root, 'android-app/app/src/main/res/values/strings.xml');
   const stringsContent = fs.readFileSync(stringsPath, 'utf8');

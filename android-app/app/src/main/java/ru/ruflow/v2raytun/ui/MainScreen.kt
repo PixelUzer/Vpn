@@ -1171,7 +1171,7 @@ private fun WatchdogSettingsTab(
                                     customMinutesInput = mins.toString()
                                     onUpdateSettings(settings.copy(pauseDurationMinutes = mins))
                                 },
-                                label = { Text("$minsм", fontSize = 12.sp, maxLines = 1) },
+                                label = { Text("${mins}м", fontSize = 12.sp, maxLines = 1) },
                                 modifier = Modifier.weight(1f)
                             )
                         }
