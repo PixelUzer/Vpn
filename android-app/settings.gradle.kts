@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "v2RayTunRuFlow"
+rootProject.name = "ekstremistov-net"
 include(":app")

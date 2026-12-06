@@ -21,7 +21,7 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Persistent structured diagnostic & crash logger for v2rayNG RuFlow (Android 16).
+ * Persistent structured diagnostic & crash logger for экстремистов.net (Android 16).
  * Captures uncaught exceptions, Xray core errors, VpnService failures, subscription parser issues,
  * and Watchdog events to a rolling file in filesDir/logs/ruflow-diagnostics.log so any issue
  * during testing can be copied or shared as a complete diagnostic bundle.
@@ -64,7 +64,7 @@ object DiagnosticLogger {
 
             info(
                 LogCategory.SYSTEM,
-                "Запуск v2rayNG RuFlow ${BuildConfig.VERSION_NAME} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ABI: ${Build.SUPPORTED_ABIS.joinToString(",")}"
+                "Запуск экстремистов.net ${BuildConfig.VERSION_NAME} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · ABI: ${Build.SUPPORTED_ABIS.joinToString(",")}"
             )
         }
     }
@@ -112,7 +112,7 @@ object DiagnosticLogger {
 
     fun buildShareableReport(context: Context, selfCheck: CoreSelfCheck, activeConfigPreview: String?): String {
         val sb = StringBuilder()
-        sb.appendLine("=== v2rayNG RuFlow Diagnostic Report ===")
+        sb.appendLine("=== экстремистов.net Diagnostic Report ===")
         sb.appendLine("Generated: ${formatTimestamp()}")
         sb.appendLine("App Version: ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")

@@ -43,6 +43,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val connectionState: StateFlow<ConnectionState> = VpnRuntimeState.connectionState
     val activeServer: StateFlow<VpnServer?> = VpnRuntimeState.activeServer
     val cutoffMessage: StateFlow<String?> = VpnRuntimeState.cutoffMessage
+    val pauseResumeAtMillis: StateFlow<Long?> = VpnRuntimeState.pauseResumeAtMillis
     val watchdogLogs: StateFlow<List<WatchdogLogEntry>> = VpnRuntimeState.logs
     val diagnosticRecords: StateFlow<List<DiagnosticLogRecord>> = DiagnosticLogger.records
 
@@ -70,7 +71,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _domainRules = MutableStateFlow(RuBypassEngine.defaultDomainRules)
     val domainRules: StateFlow<List<RuDomainRule>> = _domainRules.asStateFlow()
 
-    private val _watchdogSettings = MutableStateFlow(WatchdogSettings())
+    private val _watchdogSettings = MutableStateFlow(SubscriptionParser.loadWatchdogSettings(application))
     val watchdogSettings: StateFlow<WatchdogSettings> = _watchdogSettings.asStateFlow()
 
     private val _isPinging = MutableStateFlow(false)
@@ -96,7 +97,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _servers.value = loadedServers
         VpnRuntimeState.serverPool = loadedServers
         if (VpnRuntimeState.activeServer.value == null && loadedServers.isNotEmpty()) {
-            VpnRuntimeState.setActiveServer(loadedServers.first())
+            val savedActiveId = SubscriptionParser.loadActiveServerId(application)
+            val restored = savedActiveId?.let { id -> loadedServers.firstOrNull { it.id == id } }
+                ?: loadedServers.first()
+            VpnRuntimeState.setActiveServer(restored)
         }
         refreshSelfCheck()
         rescanRussianApps()
@@ -139,7 +143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         return runCatching {
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("v2rayNG RuFlow Diagnostic Report", report))
+            clipboard.setPrimaryClip(ClipData.newPlainText("экстремистов.net Diagnostic Report", report))
             true
         }.onFailure { err ->
             DiagnosticLogger.error(LogCategory.SYSTEM, "Не удалось скопировать отчёт в буфер", err)
@@ -161,7 +165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "v2rayNG RuFlow — отчёт об ошибках")
+                    putExtra(Intent.EXTRA_SUBJECT, "экстремистов.net — отчёт об ошибках")
                     putExtra(Intent.EXTRA_TEXT, reportText)
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -170,7 +174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "v2rayNG RuFlow — отчёт об ошибках")
+                    putExtra(Intent.EXTRA_SUBJECT, "экстремистов.net — отчёт об ошибках")
                     putExtra(Intent.EXTRA_TEXT, reportText)
                 }
                 activityContext.startActivity(Intent.createChooser(sendIntent, "Отправить лог диагностики"))
@@ -269,12 +273,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateWatchdogSettings(settings: WatchdogSettings) {
-        _watchdogSettings.value = settings
+        val sanitized = settings.copy(
+            pauseDurationMinutes = settings.pauseDurationMinutes.coerceIn(1, 720)
+        )
+        _watchdogSettings.value = sanitized
+        SubscriptionParser.saveWatchdogSettings(getApplication(), sanitized)
         syncRuntimeConfig()
+        if (connectionState.value == ConnectionState.CONNECTED) {
+            val ctx = getApplication<Application>()
+            val intent = Intent(ctx, RuFlowVpnService::class.java).apply {
+                action = RuFlowVpnService.ACTION_REFRESH_NOTIFICATION
+            }
+            runCatching { ctx.startService(intent) }
+        }
     }
 
     fun selectServer(server: VpnServer) {
         VpnRuntimeState.setActiveServer(server)
+        SubscriptionParser.saveActiveServerId(getApplication(), server.id)
         VpnRuntimeState.setCutoffMessage(null)
         DiagnosticLogger.info(LogCategory.VPN, "Выбран профиль «${server.name}» (${server.protocol.label})")
         if (connectionState.value == ConnectionState.CONNECTED) {
@@ -288,7 +304,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnRuntimeState.serverPool = updated
         SubscriptionParser.saveServers(getApplication(), updated)
         if (VpnRuntimeState.activeServer.value?.id == serverId) {
-            VpnRuntimeState.setActiveServer(updated.firstOrNull())
+            val next = updated.firstOrNull()
+            VpnRuntimeState.setActiveServer(next)
+            SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
         }
     }
 
@@ -314,6 +332,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ctx.startService(intent)
         }.onFailure { err ->
             DiagnosticLogger.error(LogCategory.VPN, "Ошибка остановки RuFlowVpnService: ${err.message}", err)
+        }
+    }
+
+    fun pauseVpnFor15Minutes() {
+        val ctx = getApplication<Application>()
+        val intent = Intent(ctx, RuFlowVpnService::class.java).apply {
+            action = RuFlowVpnService.ACTION_PAUSE_15M
+        }
+        runCatching {
+            ctx.startService(intent)
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.VPN, "Ошибка паузы RuFlowVpnService на 15 мин: ${err.message}", err)
         }
     }
 
@@ -461,7 +491,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     VpnRuntimeState.serverPool = merged
                     SubscriptionParser.saveServers(getApplication(), merged)
                     if (VpnRuntimeState.activeServer.value == null) {
-                        VpnRuntimeState.setActiveServer(parsed.first())
+                        val first = parsed.first()
+                        VpnRuntimeState.setActiveServer(first)
+                        SubscriptionParser.saveActiveServerId(getApplication(), first.id)
                     }
                     VpnRuntimeState.addLog(
                         "success",

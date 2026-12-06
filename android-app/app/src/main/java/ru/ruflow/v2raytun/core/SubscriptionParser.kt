@@ -10,6 +10,7 @@ import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
+import ru.ruflow.v2raytun.model.WatchdogSettings
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -19,6 +20,8 @@ object SubscriptionParser {
 
     private const val PREFS_NAME = "ruflow_servers_prefs"
     private const val KEY_SERVERS_JSON = "servers_json_v1"
+    private const val KEY_ACTIVE_SERVER_ID = "active_server_id_v1"
+    private const val KEY_WATCHDOG_JSON = "watchdog_settings_v1"
 
     suspend fun fetchSubscriptionUrl(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -204,15 +207,18 @@ object SubscriptionParser {
             val closing = trimmed.indexOf(']')
             if (closing > 1) {
                 val host = trimmed.substring(1, closing)
-                val portStr = trimmed.substring(closing + 1).removePrefix(":")
-                val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+                val rawPort = trimmed.substring(closing + 1).removePrefix(":")
+                val firstPort = rawPort.substringBefore(",").substringBefore("-")
+                val port = firstPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
                 return host to port
             }
         }
         val colonIdx = trimmed.lastIndexOf(':')
         return if (colonIdx > 0) {
             val host = trimmed.substring(0, colonIdx).trim()
-            val port = trimmed.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+            val rawPort = trimmed.substring(colonIdx + 1)
+            val firstPort = rawPort.substringBefore(",").substringBefore("-")
+            val port = firstPort.toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
             host to port
         } else {
             trimmed to defaultPort
@@ -274,5 +280,63 @@ object SubscriptionParser {
             }
             list
         }.getOrDefault(emptyList())
+    }
+
+    fun saveActiveServerId(context: Context, serverId: String?) {
+        runCatching {
+            val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            if (serverId.isNullOrBlank()) editor.remove(KEY_ACTIVE_SERVER_ID)
+            else editor.putString(KEY_ACTIVE_SERVER_ID, serverId)
+            editor.apply()
+        }
+    }
+
+    fun loadActiveServerId(context: Context): String? {
+        return runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_ACTIVE_SERVER_ID, null)
+        }.getOrNull()
+    }
+
+    fun saveWatchdogSettings(context: Context, settings: WatchdogSettings) {
+        runCatching {
+            val obj = JSONObject().apply {
+                put("enabled", settings.enabled)
+                put("checkTelegram", settings.checkTelegram)
+                put("checkGoogle", settings.checkGoogle)
+                put("intervalSec", settings.intervalSec)
+                put("failureThreshold", settings.failureThreshold)
+                put("timeoutMs", settings.timeoutMs)
+                put("autoDisconnectWhenEmpty", settings.autoDisconnectWhenEmpty)
+                put("deprioritizeRussiaInFailover", settings.deprioritizeRussiaInFailover)
+                put("pauseDurationMinutes", settings.pauseDurationMinutes.coerceIn(1, 720))
+            }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_WATCHDOG_JSON, obj.toString())
+                .apply()
+        }
+    }
+
+    fun loadWatchdogSettings(context: Context): WatchdogSettings {
+        val raw = runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_WATCHDOG_JSON, null)
+        }.getOrNull() ?: return WatchdogSettings()
+
+        return runCatching {
+            val obj = JSONObject(raw)
+            WatchdogSettings(
+                enabled = obj.optBoolean("enabled", true),
+                checkTelegram = obj.optBoolean("checkTelegram", true),
+                checkGoogle = obj.optBoolean("checkGoogle", true),
+                intervalSec = obj.optInt("intervalSec", 15).coerceIn(5, 300),
+                failureThreshold = obj.optInt("failureThreshold", 2).coerceIn(1, 10),
+                timeoutMs = obj.optInt("timeoutMs", 2500).coerceIn(500, 15000),
+                autoDisconnectWhenEmpty = obj.optBoolean("autoDisconnectWhenEmpty", true),
+                deprioritizeRussiaInFailover = obj.optBoolean("deprioritizeRussiaInFailover", true),
+                pauseDurationMinutes = obj.optInt("pauseDurationMinutes", 15).coerceIn(1, 720)
+            )
+        }.getOrDefault(WatchdogSettings())
     }
 }

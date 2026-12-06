@@ -418,7 +418,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 lg:sticky lg:top-0 lg:h-screen border-r border-slate-200 dark:border-slate-800 amoled:border-zinc-900 bg-white dark:bg-slate-900 amoled:bg-black">
         <div className="h-16 px-5 flex items-center border-b border-slate-200 dark:border-slate-800 amoled:border-zinc-900">
           <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 amoled:text-zinc-50 whitespace-nowrap">
-            v2rayNG RuFlow
+            экстремистов.net
           </span>
         </div>
 
@@ -504,7 +504,7 @@ export default function App() {
           <div className="relative w-64 max-w-[80vw] bg-white dark:bg-slate-900 amoled:bg-black border-r border-slate-200 dark:border-slate-800 amoled:border-zinc-900 flex flex-col z-50">
             <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 amoled:border-zinc-900">
               <span className="text-base font-bold text-slate-900 dark:text-slate-100 amoled:text-zinc-50">
-                v2rayNG RuFlow
+                экстремистов.net
               </span>
               <button
                 type="button"

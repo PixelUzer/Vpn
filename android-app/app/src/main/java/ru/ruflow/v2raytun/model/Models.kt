@@ -22,6 +22,7 @@ enum class ConnectionState {
     CONNECTING,
     CONNECTED,
     SWITCHING,
+    PAUSED,
     FAILED_CUTOFF
 }
 
@@ -121,7 +122,9 @@ data class WatchdogSettings(
     val intervalSec: Int = 15,
     val failureThreshold: Int = 2,
     val timeoutMs: Int = 2500,
-    val autoDisconnectWhenEmpty: Boolean = true
+    val autoDisconnectWhenEmpty: Boolean = true,
+    val deprioritizeRussiaInFailover: Boolean = true,
+    val pauseDurationMinutes: Int = 15
 )
 
 @Immutable

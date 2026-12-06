@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BugReport
@@ -78,6 +79,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,6 +102,9 @@ import ru.ruflow.v2raytun.ui.theme.AmberWarning
 import ru.ruflow.v2raytun.ui.theme.CrimsonCutoff
 import ru.ruflow.v2raytun.ui.theme.EmeraldConnected
 import ru.ruflow.v2raytun.ui.theme.V2RayAccentBlue
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -118,6 +123,7 @@ fun MainAppScreen(
     val connectionState by viewModel.connectionState.collectAsState()
     val activeServer by viewModel.activeServer.collectAsState()
     val cutoffMessage by viewModel.cutoffMessage.collectAsState()
+    val pauseResumeAtMillis by viewModel.pauseResumeAtMillis.collectAsState()
     val servers by viewModel.servers.collectAsState()
     val russianApps by viewModel.russianApps.collectAsState()
     val allInstalledApps by viewModel.allInstalledApps.collectAsState()
@@ -139,7 +145,7 @@ fun MainAppScreen(
     }
 
     val tabTitle = when (selectedTab) {
-        0 -> "v2rayNG RuFlow"
+        0 -> "экстремистов.net"
         1 -> "Приложения РФ"
         2 -> "Сайты РФ"
         3 -> "Настройки и тема"
@@ -246,6 +252,8 @@ fun MainAppScreen(
                     connectionState = connectionState,
                     activeServer = activeServer,
                     cutoffMessage = cutoffMessage,
+                    pauseResumeAtMillis = pauseResumeAtMillis,
+                    pauseDurationMinutes = watchdogSettings.pauseDurationMinutes,
                     servers = servers,
                     isPinging = isPinging,
                     pingingServerId = pingingServerId,
@@ -260,6 +268,8 @@ fun MainAppScreen(
                             onRequestStartVpn()
                         }
                     },
+                    onPause15Min = { viewModel.pauseVpnFor15Minutes() },
+                    onStopCompletely = { viewModel.stopVpnService() },
                     onPingAll = { viewModel.pingAllServers() },
                     onPingSingleServer = { viewModel.pingSingleServer(it) },
                     onSelectServer = { viewModel.selectServer(it) },
@@ -350,11 +360,15 @@ private fun HomeServersTab(
     connectionState: ConnectionState,
     activeServer: VpnServer?,
     cutoffMessage: String?,
+    pauseResumeAtMillis: Long?,
+    pauseDurationMinutes: Int,
     servers: List<VpnServer>,
     isPinging: Boolean,
     pingingServerId: String?,
     pingSummary: String?,
     onToggleVpn: () -> Unit,
+    onPause15Min: () -> Unit,
+    onStopCompletely: () -> Unit,
     onPingAll: () -> Unit,
     onPingSingleServer: (VpnServer) -> Unit,
     onSelectServer: (VpnServer) -> Unit,
@@ -375,11 +389,19 @@ private fun HomeServersTab(
     }
 
     val isConnected = connectionState == ConnectionState.CONNECTED
+    val isPaused = connectionState == ConnectionState.PAUSED
     val isBusy = connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.SWITCHING
     val isCutoff = connectionState == ConnectionState.FAILED_CUTOFF
 
+    val resumeTimeText = remember(pauseResumeAtMillis) {
+        pauseResumeAtMillis?.let {
+            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))
+        }
+    }
+
     val heroColor = when {
         isConnected -> EmeraldConnected
+        isPaused -> AmberWarning
         isCutoff -> CrimsonCutoff
         else -> MaterialTheme.colorScheme.primary
     }
@@ -388,12 +410,14 @@ private fun HomeServersTab(
         ConnectionState.CONNECTED -> "Отключить VPN"
         ConnectionState.CONNECTING -> "Подключение..."
         ConnectionState.SWITCHING -> "Автосмена..."
+        ConnectionState.PAUSED -> "Включить сейчас"
         ConnectionState.FAILED_CUTOFF -> "Повторить"
         ConnectionState.DISCONNECTED -> "Включить VPN"
     }
 
     val readoutLabel = when {
         isConnected -> "Подключён к серверу"
+        isPaused -> "Пауза $pauseDurationMinutes мин · автозапуск в ${resumeTimeText ?: "скоро"}"
         isBusy -> "Установка соединения..."
         isCutoff -> "VPN отключён · нет рабочих серверов"
         activeServer != null -> "Выбранный профиль (VPN отключён)"
@@ -519,6 +543,17 @@ private fun HomeServersTab(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    if (isConnected) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TextButton(onClick = onPause15Min) {
+                            Text("Отключить на $pauseDurationMinutes мин", fontSize = 13.sp)
+                        }
+                    } else if (isPaused) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TextButton(onClick = onStopCompletely) {
+                            Text("Отменить паузу и выключить", fontSize = 13.sp)
+                        }
                     }
                 }
             }
@@ -1080,12 +1115,95 @@ private fun WatchdogSettingsTab(
                         checked = settings.autoDisconnectWhenEmpty,
                         onCheckedChange = { onUpdateSettings(settings.copy(autoDisconnectWhenEmpty = it)) }
                     )
+                    HorizontalDivider()
+                    SettingSwitchRow(
+                        title = "Серверы в РФ (Москва / Россия) — в конец автосмены",
+                        checked = settings.deprioritizeRussiaInFailover,
+                        onCheckedChange = { onUpdateSettings(settings.copy(deprioritizeRussiaInFailover = it)) }
+                    )
+                    Text(
+                        text = "При автопереключении серверы РФ пробуются только как крайний вариант, если зарубежные недоступны. Порядок в основном списке после пинга не меняется.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     OutlinedButton(
                         onClick = onTestFailover,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Проверить переключение на следующий сервер")
+                    }
+                }
+            }
+        }
+
+        item(key = "notification_pause_card") {
+            var customMinutesInput by remember(settings.pauseDurationMinutes) {
+                mutableStateOf(settings.pauseDurationMinutes.toString())
+            }
+            val presets = listOf(5, 10, 15, 30, 60)
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Пауза VPN из уведомления",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Через сколько минут туннель автоматически включится обратно после нажатия «Откл. на ${settings.pauseDurationMinutes} мин» в уведомлении.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { mins ->
+                            FilterChip(
+                                selected = settings.pauseDurationMinutes == mins,
+                                onClick = {
+                                    customMinutesInput = mins.toString()
+                                    onUpdateSettings(settings.copy(pauseDurationMinutes = mins))
+                                },
+                                label = { Text("$minsм", fontSize = 12.sp, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = customMinutesInput,
+                            onValueChange = { value ->
+                                customMinutesInput = value.filter { it.isDigit() }.take(3)
+                            },
+                            label = { Text("Своё время (1–720 мин)", fontSize = 12.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val parsed = customMinutesInput.toIntOrNull()?.coerceIn(1, 720)
+                                if (parsed != null) {
+                                    customMinutesInput = parsed.toString()
+                                    onUpdateSettings(settings.copy(pauseDurationMinutes = parsed))
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("ОК")
+                        }
                     }
                 }
             }

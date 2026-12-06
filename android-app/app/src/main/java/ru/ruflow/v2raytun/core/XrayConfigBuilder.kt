@@ -224,7 +224,7 @@ object XrayConfigBuilder {
      * Must NOT include `tun` inbound or conflicting ports so multiple probes can run concurrently.
      */
     fun buildDelayTestConfigJson(server: VpnServer): String? {
-        if (server.protocol == VpnProtocol.HYSTERIA2 || server.protocol == VpnProtocol.AMNEZIA_WG) {
+        if (server.protocol == VpnProtocol.AMNEZIA_WG) {
             return null
         }
         val proxyOutbound = runCatching { buildProxyOutbound(server) }.getOrNull() ?: return null
@@ -246,6 +246,7 @@ object XrayConfigBuilder {
             VpnProtocol.VMESS -> buildVmessOutbound(server)
             VpnProtocol.TROJAN -> buildTrojanOutbound(server)
             VpnProtocol.SHADOWSOCKS -> buildShadowsocksOutbound(server)
+            VpnProtocol.HYSTERIA2 -> buildHysteria2Outbound(server)
             else -> buildVlessOutbound(server)
         }
     }
@@ -385,6 +386,134 @@ object XrayConfigBuilder {
                     )
                 )
             )
+        }
+    }
+
+    /**
+     * Native Xray-core v26 Hysteria2 outbound (`protocol: "hysteria"`, `version: 2`,
+     * `network: "hysteria"`, TLS `alpn: ["h3"]`, optional Salamander `finalmask`,
+     * `udphop` port-hopping, and Brutal QUIC bandwidth caps).
+     */
+    private fun buildHysteria2Outbound(server: VpnServer): JSONObject {
+        val (auth, query) = extractUserInfoAndQuery(server.rawUri)
+        val sni = query["sni"]?.ifBlank { query["peer"] }?.ifBlank { server.host } ?: server.host
+        val allowInsecure = query["insecure"] == "1" ||
+            query["insecure"]?.equals("true", ignoreCase = true) == true ||
+            query["allowInsecure"] == "1" ||
+            query["allowInsecure"]?.equals("true", ignoreCase = true) == true
+
+        val alpnRaw = query["alpn"].orEmpty()
+        val alpnList = if (alpnRaw.isNotBlank()) {
+            alpnRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        } else {
+            listOf("h3")
+        }
+
+        val obfsType = query["obfs"]?.trim()?.lowercase().orEmpty()
+        val obfsPassword = query["obfs-password"]?.trim().orEmpty()
+        val authorityPortRange = extractAuthorityPortRange(server.rawUri)
+        val mport = query["mport"]?.trim()
+            ?.ifBlank { query["ports"]?.trim() }
+            ?.ifBlank { authorityPortRange }
+            ?: authorityPortRange.orEmpty()
+        val upMbps = normalizeBandwidth(query["upmbps"]?.trim().orEmpty())
+        val downMbps = normalizeBandwidth(query["downmbps"]?.trim().orEmpty())
+        val pinSha256 = query["pinSHA256"]?.trim()?.replace(":", "")?.lowercase().orEmpty()
+
+        val tlsSettings = JSONObject().apply {
+            if (sni.isNotBlank()) put("serverName", sni)
+            put("allowInsecure", allowInsecure)
+            put("alpn", JSONArray(alpnList))
+            if (pinSha256.isNotEmpty()) {
+                put("pinnedPeerCertSha256", pinSha256)
+            }
+        }
+
+        val hysteriaSettings = JSONObject().apply {
+            put("version", 2)
+            if (auth.isNotEmpty()) put("auth", auth)
+            if (mport.isNotBlank()) {
+                put(
+                    "udphop",
+                    JSONObject().apply {
+                        put("port", mport)
+                        put("interval", 30)
+                    }
+                )
+            }
+        }
+
+        val finalmask = JSONObject().apply {
+            if (obfsType == "salamander" && obfsPassword.isNotEmpty()) {
+                put(
+                    "udp",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("type", "salamander")
+                            put("settings", JSONObject().put("password", obfsPassword))
+                        }
+                    )
+                )
+            }
+            if (upMbps.isNotEmpty() || downMbps.isNotEmpty()) {
+                put(
+                    "quicParams",
+                    JSONObject().apply {
+                        put("congestion", "brutal")
+                        if (upMbps.isNotEmpty()) put("brutalUp", upMbps)
+                        if (downMbps.isNotEmpty()) put("brutalDown", downMbps)
+                    }
+                )
+            }
+        }
+
+        val streamSettings = JSONObject().apply {
+            put("network", "hysteria")
+            put("security", "tls")
+            put("tlsSettings", tlsSettings)
+            put("hysteriaSettings", hysteriaSettings)
+            if (finalmask.length() > 0) {
+                put("finalmask", finalmask)
+            }
+        }
+
+        return JSONObject().apply {
+            put("tag", "proxy")
+            put("protocol", "hysteria")
+            put(
+                "settings",
+                JSONObject().apply {
+                    put("address", server.host)
+                    put("port", server.port)
+                    put("version", 2)
+                }
+            )
+            put("streamSettings", streamSettings)
+        }
+    }
+
+    private fun extractAuthorityPortRange(rawUri: String): String? {
+        val withoutFragment = rawUri.substringBefore("#").trim()
+        val authority = withoutFragment.substringAfter("://", "")
+            .substringBefore("?")
+            .substringBefore("/")
+        val hostPort = if (authority.contains("@")) authority.substringAfterLast("@") else authority
+        val portPart = if (hostPort.startsWith("[")) {
+            hostPort.substringAfter("]", "").removePrefix(":")
+        } else {
+            hostPort.substringAfterLast(":", "")
+        }
+        return if (portPart.contains("-") || portPart.contains(",")) portPart else null
+    }
+
+    private fun normalizeBandwidth(raw: String): String {
+        val trimmed = raw.trim().lowercase()
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.endsWith("bps") || trimmed.endsWith("b/s")) {
+            trimmed
+        } else {
+            val digits = trimmed.filter { it.isDigit() }
+            if (digits.isNotEmpty()) "${digits}mbps" else ""
         }
     }
 

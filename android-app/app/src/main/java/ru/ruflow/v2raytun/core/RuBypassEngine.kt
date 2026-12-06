@@ -7,6 +7,7 @@ import android.os.Build
 import ru.ruflow.v2raytun.model.InstalledAppInfo
 import ru.ruflow.v2raytun.model.RuDomainRule
 import ru.ruflow.v2raytun.model.RussianApp
+import ru.ruflow.v2raytun.model.VpnServer
 
 object RuBypassEngine {
 
@@ -303,5 +304,56 @@ object RuBypassEngine {
         }
 
         return false to "Через VPN-туннель (зарубежный ресурс)"
+    }
+
+    private val russiaCodeTokenRegex = Regex("(^|[^a-zа-яё])(ru\\d*|рф|msk|мск|spb|спб)([^a-zа-яё]|$)")
+
+    private val russiaLocationKeywords = listOf(
+        "россия",
+        "российск",
+        "москва",
+        "санкт-петербург",
+        "петербург",
+        "питер",
+        "екатеринбург",
+        "новосибирск",
+        "казань",
+        "краснодар",
+        "самара",
+        "нижний новгород",
+        "владивосток",
+        "хабаровск",
+        "russia",
+        "moscow",
+        "saint petersburg",
+        "st. petersburg",
+        "st petersburg",
+        "ekaterinburg",
+        "novosibirsk",
+        "kazan",
+        "krasnodar"
+    )
+
+    /**
+     * Detects whether a VPN server is located in Russia (Moscow, SPb, 🇷🇺, RU, .ru host, etc.).
+     * Used ONLY in Watchdog failover ordering when "Серверы в РФ — в конец автосмены" is enabled;
+     * does NOT change the main pinged server list order.
+     */
+    fun isRussiaServer(server: VpnServer): Boolean {
+        val nameRaw = server.name
+        if (nameRaw.contains("🇷🇺")) return true
+
+        val lowerName = nameRaw.lowercase()
+        if (russiaLocationKeywords.any { lowerName.contains(it) }) return true
+        if (russiaCodeTokenRegex.containsMatchIn(lowerName)) return true
+
+        val lowerHost = server.host.trim().lowercase()
+        if (lowerHost.endsWith(".ru") || lowerHost.endsWith(".рф") || lowerHost.endsWith(".su") || lowerHost.endsWith(".moscow")) {
+            return true
+        }
+        if (lowerHost.startsWith("ru-") || lowerHost.startsWith("ru.") || lowerHost.startsWith("msk-") || lowerHost.startsWith("moscow")) {
+            return true
+        }
+        return false
     }
 }

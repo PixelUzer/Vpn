@@ -782,7 +782,7 @@ export function generateXrayRoutingConfig(
   const bypassedApps = apps.filter((a) => a.bypassVpn);
 
   const config = {
-    remarks: 'v2RayTun RuFlow — Автообход РФ и оптимизация под 250+ узлов (Android 16 / API 36)',
+    remarks: 'экстремистов.net — Автообход РФ и оптимизация под 250+ узлов (Android 16 / API 36)',
     targetPlatform: {
       os: 'Android 16 (Baklava)',
       targetSdk: 36,
@@ -990,7 +990,7 @@ export function generateWatchdogScript(watchdog: WatchdogConfig): string {
 
   return `#!/usr/bin/env node
 /**
- * v2RayTun RuFlow — Автономный Watchdog автопереключения и аварийного отключения VPN
+ * экстремистов.net — Автономный Watchdog автопереключения и аварийного отключения VPN
  * Проверяет доступность Telegram и Google через локальный прокси Xray/Sing-box.
  * Если текущий узел не отвечает ${watchdog.failureThreshold} раза подряд — переключается на следующий рабочий.
  * Если ни один из конфигов не работает — полностью отключает VPN и отправляет уведомление.

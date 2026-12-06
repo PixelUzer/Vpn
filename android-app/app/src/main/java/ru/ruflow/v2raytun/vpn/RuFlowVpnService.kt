@@ -26,6 +26,7 @@ import ru.ruflow.v2raytun.MainActivity
 import ru.ruflow.v2raytun.core.DiagnosticLogger
 import ru.ruflow.v2raytun.core.RuBypassEngine
 import ru.ruflow.v2raytun.core.ServerPinger
+import ru.ruflow.v2raytun.core.SubscriptionParser
 import ru.ruflow.v2raytun.core.XrayConfigBuilder
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.LogCategory
@@ -49,6 +50,9 @@ object VpnRuntimeState {
     private val _cutoffMessage = MutableStateFlow<String?>(null)
     val cutoffMessage: StateFlow<String?> = _cutoffMessage.asStateFlow()
 
+    private val _pauseResumeAtMillis = MutableStateFlow<Long?>(null)
+    val pauseResumeAtMillis: StateFlow<Long?> = _pauseResumeAtMillis.asStateFlow()
+
     private val _logs = MutableStateFlow<List<WatchdogLogEntry>>(emptyList())
     val logs: StateFlow<List<WatchdogLogEntry>> = _logs.asStateFlow()
 
@@ -64,6 +68,61 @@ object VpnRuntimeState {
     @Volatile
     var watchdogSettings: WatchdogSettings = WatchdogSettings()
 
+    /**
+     * Hydrates persisted servers, last selected server, Watchdog/pause settings,
+     * and installed Russian/Android Auto/custom bypass apps directly from disk.
+     * Critical for Android Always-On VPN auto-start after device reboot when MainActivity has not opened yet!
+     */
+    fun hydrateFromStorage(context: Context) {
+        val loadedSettings = SubscriptionParser.loadWatchdogSettings(context)
+        watchdogSettings = loadedSettings
+
+        if (serverPool.isEmpty()) {
+            val savedServers = SubscriptionParser.loadServers(context)
+            if (savedServers.isNotEmpty()) {
+                serverPool = savedServers
+                DiagnosticLogger.info(
+                    LogCategory.VPN,
+                    "Автозагрузка из памяти: восстановлено ${savedServers.size} серверов"
+                )
+            }
+        }
+
+        if (_activeServer.value == null && serverPool.isNotEmpty()) {
+            val savedActiveId = SubscriptionParser.loadActiveServerId(context)
+            val restored = savedActiveId?.let { id -> serverPool.firstOrNull { it.id == id } }
+                ?: selectPreferredInitialServer(serverPool, loadedSettings.deprioritizeRussiaInFailover)
+            if (restored != null) {
+                _activeServer.value = restored
+            }
+        }
+
+        if (bypassedPackages.isEmpty()) {
+            val scannedApps = RuBypassEngine.scanInstalledRussianApps(context)
+            bypassedPackages = scannedApps
+                .filter { it.bypassVpn }
+                .map { it.packageName }
+                .toSet()
+        }
+    }
+
+    fun selectPreferredInitialServer(
+        servers: List<VpnServer>,
+        deprioritizeRussia: Boolean
+    ): VpnServer? {
+        if (servers.isEmpty()) return null
+        val nonFailed = servers.filter { it.status != ServerStatus.FAILED }
+        val pool = if (nonFailed.isNotEmpty()) nonFailed else servers
+        return if (deprioritizeRussia) {
+            pool.minWithOrNull(
+                compareBy<VpnServer> { RuBypassEngine.isRussiaServer(it) }
+                    .thenBy { it.latencyMs ?: Int.MAX_VALUE }
+            )
+        } else {
+            pool.minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
+        }
+    }
+
     fun setConnectionState(state: ConnectionState) {
         _connectionState.value = state
     }
@@ -74,6 +133,10 @@ object VpnRuntimeState {
 
     fun setCutoffMessage(message: String?) {
         _cutoffMessage.value = message
+    }
+
+    fun setPauseResumeAtMillis(resumeAtMillis: Long?) {
+        _pauseResumeAtMillis.value = resumeAtMillis
     }
 
     fun addLog(level: String, message: String) {
@@ -102,7 +165,9 @@ class RuFlowVpnService : VpnService() {
     companion object {
         const val ACTION_START = "ru.ruflow.v2raytun.ACTION_START"
         const val ACTION_STOP = "ru.ruflow.v2raytun.ACTION_STOP"
+        const val ACTION_PAUSE_15M = "ru.ruflow.v2raytun.ACTION_PAUSE_15M"
         const val ACTION_SWITCH_NEXT = "ru.ruflow.v2raytun.ACTION_SWITCH_NEXT"
+        const val ACTION_REFRESH_NOTIFICATION = "ru.ruflow.v2raytun.ACTION_REFRESH_NOTIFICATION"
 
         private const val CHANNEL_STATUS = "ruflow_vpn_status"
         private const val CHANNEL_ALERTS = "ruflow_watchdog_alerts"
@@ -113,22 +178,45 @@ class RuFlowVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var watchdogJob: Job? = null
+    private var pauseJob: Job? = null
+    private var bootStartJob: Job? = null
+    private var pausedServer: VpnServer? = null
+    private var lastBypassedCount: Int = 0
     private val failedIdsInSession = LinkedHashSet<String>()
 
     override fun onCreate() {
         super.onCreate()
         DiagnosticLogger.init(this)
         ensureNotificationChannels()
+        VpnRuntimeState.hydrateFromStorage(this)
         DiagnosticLogger.info(LogCategory.VPN, "RuFlowVpnService.onCreate() завершён")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START
-        DiagnosticLogger.info(LogCategory.VPN, "onStartCommand action=$action")
+        // Hydrate persisted servers/settings/bypass rules in case Android started VpnService directly on reboot
+        VpnRuntimeState.hydrateFromStorage(this)
+
+        val isSystemAutoStart = intent == null || intent.action == SERVICE_INTERFACE
+        val action = if (isSystemAutoStart) ACTION_START else (intent?.action ?: ACTION_START)
+        DiagnosticLogger.info(
+            LogCategory.VPN,
+            "onStartCommand action=$action (autoStart=$isSystemAutoStart, pool=${VpnRuntimeState.serverPool.size})"
+        )
+
         when (action) {
             ACTION_STOP -> {
+                bootStartJob?.cancel()
                 stopVpnInternal("VPN отключён пользователем.", isOutageCutoff = false)
                 return START_NOT_STICKY
+            }
+            ACTION_PAUSE_15M -> {
+                bootStartJob?.cancel()
+                pauseVpnForConfiguredDuration()
+                return START_STICKY
+            }
+            ACTION_REFRESH_NOTIFICATION -> {
+                refreshActiveNotification()
+                return START_STICKY
             }
             ACTION_SWITCH_NEXT -> {
                 serviceScope.launch {
@@ -139,23 +227,58 @@ class RuFlowVpnService : VpnService() {
                 return START_STICKY
             }
             else -> {
+                cancelPauseTimer()
+                bootStartJob?.cancel()
                 failedIdsInSession.clear()
                 VpnRuntimeState.setCutoffMessage(null)
-                val target = VpnRuntimeState.activeServer.value
-                    ?: VpnRuntimeState.serverPool.firstOrNull { it.status != ServerStatus.FAILED }
-                    ?: VpnRuntimeState.serverPool.firstOrNull()
 
+                val target = resolveStartupTargetServer()
                 if (target == null) {
                     stopVpnInternal(
-                        "Нет доступных серверов. Добавьте конфиг или подписку.",
+                        "Нет сохранённых серверов. Откройте приложение и добавьте конфиг или подписку.",
                         isOutageCutoff = true
                     )
                     return START_NOT_STICKY
                 }
-                startTunnelForServer(target)
+
+                if (isSystemAutoStart && !ServerPinger.hasActiveInternet(this)) {
+                    // Android Always-On VPN booted before cellular/Wi-Fi initialized — wait gracefully instead of failing!
+                    VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING)
+                    VpnRuntimeState.setActiveServer(target)
+                    startForegroundCompat(
+                        buildStatusNotification(
+                            title = "экстремистов.net · Ожидание сети...",
+                            text = "Автозапуск после перезагрузки · ${target.name}"
+                        )
+                    )
+                    bootStartJob = serviceScope.launch {
+                        DiagnosticLogger.info(
+                            LogCategory.VPN,
+                            "Автозапуск после перезагрузки: ждём появления сети до 25 сек..."
+                        )
+                        var waited = 0
+                        while (isActive && !ServerPinger.hasActiveInternet(this@RuFlowVpnService) && waited < 25) {
+                            delay(1000L)
+                            waited++
+                        }
+                        VpnRuntimeState.hydrateFromStorage(this@RuFlowVpnService)
+                        val readyTarget = resolveStartupTargetServer() ?: target
+                        startTunnelForServer(readyTarget)
+                    }
+                } else {
+                    startTunnelForServer(target)
+                }
                 return START_STICKY
             }
         }
+    }
+
+    private fun resolveStartupTargetServer(): VpnServer? {
+        val deprioritizeRu = VpnRuntimeState.watchdogSettings.deprioritizeRussiaInFailover
+        return VpnRuntimeState.activeServer.value
+            ?: pausedServer
+            ?: VpnRuntimeState.selectPreferredInitialServer(VpnRuntimeState.serverPool, deprioritizeRu)
+            ?: VpnRuntimeState.serverPool.firstOrNull()
     }
 
     override fun onRevoke() {
@@ -166,6 +289,8 @@ class RuFlowVpnService : VpnService() {
 
     override fun onDestroy() {
         DiagnosticLogger.info(LogCategory.VPN, "RuFlowVpnService.onDestroy()")
+        bootStartJob?.cancel()
+        cancelPauseTimer()
         watchdogJob?.cancel()
         XrayCoreBridge.stopCore()
         runCatching { vpnInterface?.close() }
@@ -174,13 +299,90 @@ class RuFlowVpnService : VpnService() {
         super.onDestroy()
     }
 
+    private fun cancelPauseTimer() {
+        pauseJob?.cancel()
+        pauseJob = null
+        VpnRuntimeState.setPauseResumeAtMillis(null)
+    }
+
+    private fun currentPauseMinutes(): Int =
+        VpnRuntimeState.watchdogSettings.pauseDurationMinutes.coerceIn(1, 720)
+
+    private fun refreshActiveNotification() {
+        val state = VpnRuntimeState.connectionState.value
+        val active = VpnRuntimeState.activeServer.value
+        if (state == ConnectionState.CONNECTED && active != null) {
+            updateStatusNotification(
+                title = "экстремистов.net · ${active.name}",
+                text = "В обходе $lastBypassedCount прил. · Watchdog TG/Google активен"
+            )
+        }
+    }
+
+    private fun pauseVpnForConfiguredDuration() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        cancelPauseTimer()
+
+        val pauseMinutes = currentPauseMinutes()
+        val pauseDurationMs = pauseMinutes * 60L * 1000L
+
+        val serverToResume = resolveStartupTargetServer()
+        pausedServer = serverToResume
+
+        // Stop Xray core and close TUN immediately so VPN is completely off during the pause
+        XrayCoreBridge.stopCore()
+        runCatching { vpnInterface?.close() }
+        vpnInterface = null
+
+        val resumeAtMillis = System.currentTimeMillis() + pauseDurationMs
+        val resumeTimeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resumeAtMillis))
+
+        VpnRuntimeState.setPauseResumeAtMillis(resumeAtMillis)
+        VpnRuntimeState.setConnectionState(ConnectionState.PAUSED)
+        VpnRuntimeState.addLog(
+            "info",
+            "VPN отключён на $pauseMinutes мин. Автоматическое включение в $resumeTimeStr."
+        )
+
+        startForegroundCompat(
+            buildPausedNotification(
+                pauseMinutes = pauseMinutes,
+                resumeTimeStr = resumeTimeStr,
+                serverName = serverToResume?.name
+            )
+        )
+
+        pauseJob = serviceScope.launch {
+            delay(pauseDurationMs)
+            VpnRuntimeState.setPauseResumeAtMillis(null)
+            VpnRuntimeState.hydrateFromStorage(this@RuFlowVpnService)
+            val target = pausedServer ?: resolveStartupTargetServer()
+            if (target != null) {
+                VpnRuntimeState.addLog(
+                    "info",
+                    "Пауза $pauseMinutes мин завершена — автоматически включаю «${target.name}»."
+                )
+                startTunnelForServer(target)
+            } else {
+                stopVpnInternal("Пауза завершена, сервер не выбран.", isOutageCutoff = false)
+            }
+        }
+    }
+
     private fun startTunnelForServer(server: VpnServer) {
         try {
+            cancelPauseTimer()
+            pausedServer = server
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING)
             VpnRuntimeState.setActiveServer(server)
+            SubscriptionParser.saveActiveServerId(this, server.id)
 
             startForegroundCompat(
-                buildStatusNotification("Подключение к ${server.name}...", "Обход РФ и Android Auto активен")
+                buildStatusNotification(
+                    title = "экстремистов.net · Подключение...",
+                    text = "${server.name} · Обход РФ и Android Auto активен"
+                )
             )
 
             // Stop previous Xray core BEFORE closing old TUN interface
@@ -189,7 +391,7 @@ class RuFlowVpnService : VpnService() {
             vpnInterface = null
 
             val builder = Builder()
-                .setSession("v2rayNG RuFlow · ${server.name}")
+                .setSession("экстремистов.net · ${server.name}")
                 .setMtu(1500)
                 .addAddress("10.16.0.2", 30)
                 .addRoute("0.0.0.0", 0)
@@ -210,6 +412,7 @@ class RuFlowVpnService : VpnService() {
                     bypassedCount++
                 }
             }
+            lastBypassedCount = bypassedCount
             DiagnosticLogger.info(
                 LogCategory.BYPASS,
                 "Split-tunnel применён: обойдено $bypassedCount приложений (РФ + Android Auto + пользовательские)"
@@ -248,8 +451,8 @@ class RuFlowVpnService : VpnService() {
             )
 
             updateStatusNotification(
-                "Подключён: ${server.name}",
-                "Обход ($bypassedCount прил.) · Watchdog TG/Google активен"
+                title = "экстремистов.net · ${server.name}",
+                text = "В обходе $bypassedCount прил. · Watchdog TG/Google активен"
             )
 
             startWatchdogLoop(server)
@@ -273,18 +476,35 @@ class RuFlowVpnService : VpnService() {
 
         watchdogJob = serviceScope.launch {
             var consecutiveFailures = 0
-            // Brief warm-up delay so Xray TUN + TLS/Reality handshake settles before first check
-            delay(3500L)
+            var loggedOfflineWait = false
+            // Brief warm-up delay so Xray TUN + TLS/Reality/Hysteria2 handshake settles before first check
+            delay(4000L)
 
             while (isActive) {
+                val liveSettings = VpnRuntimeState.watchdogSettings
+                if (!liveSettings.enabled) break
                 val active = VpnRuntimeState.activeServer.value ?: break
 
+                // Do NOT falsely fail/disconnect when the phone itself temporarily has no cellular/Wi-Fi (e.g. reboot or elevator)
+                if (!ServerPinger.hasActiveInternet(this@RuFlowVpnService)) {
+                    if (!loggedOfflineWait) {
+                        DiagnosticLogger.info(
+                            LogCategory.WATCHDOG,
+                            "Сеть на устройстве временно недоступна — Watchdog ждёт восстановления интернета."
+                        )
+                        loggedOfflineWait = true
+                    }
+                    delay(5000L)
+                    continue
+                }
+                loggedOfflineWait = false
+
                 val targetProbe = ServerPinger.probeActiveTunnelTelegramAndGoogle(
-                    checkTelegram = settings.checkTelegram,
-                    checkGoogle = settings.checkGoogle
+                    checkTelegram = liveSettings.checkTelegram,
+                    checkGoogle = liveSettings.checkGoogle
                 )
 
-                val ok = targetProbe.isHealthy(settings.checkTelegram, settings.checkGoogle)
+                val ok = targetProbe.isHealthy(liveSettings.checkTelegram, liveSettings.checkGoogle)
 
                 if (ok) {
                     consecutiveFailures = 0
@@ -299,34 +519,55 @@ class RuFlowVpnService : VpnService() {
                     consecutiveFailures++
                     VpnRuntimeState.addLog(
                         "warning",
-                        "Сбой проверки через туннель «${active.name}» ($consecutiveFailures/${settings.failureThreshold}): " +
+                        "Сбой проверки через туннель «${active.name}» ($consecutiveFailures/${liveSettings.failureThreshold}): " +
                             "TG=${if (targetProbe.telegramOk) "ОК" else "СБОЙ"}, Google=${if (targetProbe.googleOk) "ОК" else "СБОЙ"}"
                     )
-                    if (consecutiveFailures >= settings.failureThreshold) {
+                    if (consecutiveFailures >= liveSettings.failureThreshold) {
                         failedIdsInSession.add(active.id)
                         attemptFailoverSwitch("Нет ответа Telegram/Google через «${active.name}»")
                         break
                     }
                 }
-                delay(settings.intervalSec.coerceAtLeast(5) * 1000L)
+                delay(liveSettings.intervalSec.coerceAtLeast(5) * 1000L)
             }
         }
     }
 
     private suspend fun attemptFailoverSwitch(reason: String) {
+        VpnRuntimeState.hydrateFromStorage(this)
         VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING)
-        VpnRuntimeState.addLog("warning", "$reason — ищу рабочий конфиг через Xray...")
+        val deprioritizeRu = VpnRuntimeState.watchdogSettings.deprioritizeRussiaInFailover
+        VpnRuntimeState.addLog(
+            "warning",
+            "$reason — ищу рабочий конфиг через Xray" +
+                if (deprioritizeRu) " (серверы РФ в конце очереди)..." else "..."
+        )
 
-        val candidates = VpnRuntimeState.serverPool
+        val rawCandidates = VpnRuntimeState.serverPool
             .filter { it.id !in failedIdsInSession && it.status != ServerStatus.FAILED }
-            .sortedBy { it.latencyMs ?: Int.MAX_VALUE }
+
+        // If deprioritizeRussiaInFailover is enabled, move Russia/Moscow servers to the very bottom as last resort
+        // WITHOUT modifying the user's main pinged server list order!
+        val candidates = if (deprioritizeRu) {
+            rawCandidates.sortedWith(
+                compareBy<VpnServer> { RuBypassEngine.isRussiaServer(it) }
+                    .thenBy { it.latencyMs ?: Int.MAX_VALUE }
+            )
+        } else {
+            rawCandidates.sortedBy { it.latencyMs ?: Int.MAX_VALUE }
+        }
 
         for (candidate in candidates) {
             val (tested, _) = ServerPinger.pingSingleServerReal(this, candidate)
             if (tested.status == ServerStatus.HEALTHY) {
+                val ruNote = if (deprioritizeRu && RuBypassEngine.isRussiaServer(tested)) {
+                    " [резервный РФ]"
+                } else {
+                    ""
+                }
                 VpnRuntimeState.addLog(
                     "success",
-                    "Автопереключение на рабочий сервер «${tested.name}» (${tested.latencyMs} мс)."
+                    "Автопереключение на рабочий сервер «${tested.name}»$ruNote (${tested.latencyMs} мс)."
                 )
                 startTunnelForServer(tested)
                 return
@@ -335,14 +576,21 @@ class RuFlowVpnService : VpnService() {
             }
         }
 
-        // Zero working configs left -> fully disconnect VPN and notify user!
-        stopVpnInternal(
-            "Рабочие VPN-конфиги не найдены (Telegram и Google недоступны ни через один сервер). VPN полностью отключён.",
-            isOutageCutoff = true
-        )
+        if (VpnRuntimeState.watchdogSettings.autoDisconnectWhenEmpty) {
+            stopVpnInternal(
+                "Рабочие VPN-конфиги не найдены (Telegram и Google недоступны ни через один сервер). VPN полностью отключён.",
+                isOutageCutoff = true
+            )
+        } else {
+            VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
+            VpnRuntimeState.addLog("error", "Рабочие альтернативные серверы не найдены; автоотключение выключено в настройках.")
+        }
     }
 
     private fun stopVpnInternal(message: String, isOutageCutoff: Boolean) {
+        bootStartJob?.cancel()
+        bootStartJob = null
+        cancelPauseTimer()
         watchdogJob?.cancel()
         watchdogJob = null
         XrayCoreBridge.stopCore()
@@ -385,6 +633,18 @@ class RuFlowVpnService : VpnService() {
         manager.notify(NOTIF_STATUS_ID, buildStatusNotification(title, text))
     }
 
+    private fun serviceActionPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, RuFlowVpnService::class.java).apply {
+            this.action = action
+        }
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
     private fun buildStatusNotification(title: String, text: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -392,12 +652,66 @@ class RuFlowVpnService : VpnService() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val stopPendingIntent = serviceActionPendingIntent(ACTION_STOP, 10)
+        val pausePendingIntent = serviceActionPendingIntent(ACTION_PAUSE_15M, 11)
+        val pauseMinutes = currentPauseMinutes()
+
         return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Выключить",
+                stopPendingIntent
+            )
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Откл. на $pauseMinutes мин",
+                pausePendingIntent
+            )
+            .build()
+    }
+
+    private fun buildPausedNotification(
+        pauseMinutes: Int,
+        resumeTimeStr: String,
+        serverName: String?
+    ): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val resumePendingIntent = serviceActionPendingIntent(ACTION_START, 12)
+        val stopPendingIntent = serviceActionPendingIntent(ACTION_STOP, 13)
+        val details = if (!serverName.isNullOrBlank()) {
+            "Автоподключение в $resumeTimeStr · $serverName"
+        } else {
+            "Автоподключение в $resumeTimeStr"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_STATUS)
+            .setSmallIcon(android.R.drawable.ic_media_pause)
+            .setContentTitle("экстремистов.net · Пауза $pauseMinutes мин")
+            .setContentText(details)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openIntent)
+            .addAction(
+                android.R.drawable.ic_media_play,
+                "Включить сейчас",
+                resumePendingIntent
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Выключить",
+                stopPendingIntent
+            )
             .build()
     }
 
@@ -411,7 +725,7 @@ class RuFlowVpnService : VpnService() {
         )
         val alert = NotificationCompat.Builder(this, CHANNEL_ALERTS)
             .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle("Рабочие VPN-конфиги не найдены — VPN отключён")
+            .setContentTitle("экстремистов.net — нет рабочих серверов")
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)

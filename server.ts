@@ -277,7 +277,7 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="v2rayNG-RuFlow-android16-github.zip"'
+        'attachment; filename="ekstremistov-net-android16-github.zip"'
       );
       res.setHeader('Content-Length', String(zipBuffer.length));
       return res.send(zipBuffer);
@@ -301,7 +301,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`v2RayTun RuFlow server listening on http://localhost:${PORT}`);
+    console.log(`экстремистов.net server listening on http://localhost:${PORT}`);
   });
 }
 

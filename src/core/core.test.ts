@@ -283,6 +283,10 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(xrayConfigContent, /put\("protocol", "tun"\)/);
   assert.match(xrayConfigContent, /put\("tag", "dns-out"\)/);
   assert.match(xrayConfigContent, /buildDelayTestConfigJson/);
+  assert.match(xrayConfigContent, /buildHysteria2Outbound/);
+  assert.match(xrayConfigContent, /put\("protocol", "hysteria"\)/);
+  assert.match(xrayConfigContent, /hysteriaSettings/);
+  assert.match(xrayConfigContent, /salamander/);
   assert.match(xrayConfigContent, /extractUserInfoAndQuery/);
   assert.doesNotMatch(xrayConfigContent, /java\.net\.URI/);
 
@@ -294,14 +298,41 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   const bypassContent = fs.readFileSync(bypassPath, 'utf8');
   assert.match(bypassContent, /com\.google\.android\.projection\.gearhead/);
   assert.match(bypassContent, /scanAllInstalledApps/);
+  assert.match(bypassContent, /isRussiaServer/);
+  assert.match(bypassContent, /москва/);
   assert.doesNotMatch(bypassContent, /isInstalled = false/);
 
   const viewModelContent = fs.readFileSync(viewModelPath, 'utf8');
   assert.match(viewModelContent, /pingAllServersReal/);
   assert.match(viewModelContent, /addCustomBypassApp/);
+  assert.match(viewModelContent, /saveWatchdogSettings/);
+  assert.match(viewModelContent, /saveActiveServerId/);
 
   const mainScreenContent = fs.readFileSync(mainScreenPath, 'utf8');
   assert.match(mainScreenContent, /AddCustomAppDialog/);
+  assert.match(mainScreenContent, /Серверы в РФ/);
+  assert.match(mainScreenContent, /Пауза VPN из уведомления/);
+
+  const stringsPath = path.join(root, 'android-app/app/src/main/res/values/strings.xml');
+  const stringsContent = fs.readFileSync(stringsPath, 'utf8');
+  assert.match(stringsContent, /экстремистов\.net/);
+
+  const iconFgPath = path.join(root, 'android-app/app/src/main/res/drawable/ic_launcher_foreground.xml');
+  const iconBgPath = path.join(root, 'android-app/app/src/main/res/drawable/ic_launcher_background.xml');
+  const iconFgContent = fs.readFileSync(iconFgPath, 'utf8');
+  const iconBgContent = fs.readFileSync(iconBgPath, 'utf8');
+  assert.match(iconBgContent, /#09306B/);
+  assert.match(iconFgContent, /#F0C850/);
+
+  const vpnServiceContent = fs.readFileSync(vpnServicePath, 'utf8');
+  assert.match(vpnServiceContent, /ACTION_PAUSE_15M/);
+  assert.match(vpnServiceContent, /ACTION_REFRESH_NOTIFICATION/);
+  assert.match(vpnServiceContent, /hydrateFromStorage/);
+  assert.match(vpnServiceContent, /deprioritizeRussiaInFailover/);
+  assert.match(vpnServiceContent, /pauseDurationMinutes/);
+  assert.match(vpnServiceContent, /Откл\. на \$pauseMinutes мин/);
+  assert.match(vpnServiceContent, /Выключить/);
+  assert.match(vpnServiceContent, /Включить сейчас/);
 
   const workflowContent = fs.readFileSync(workflowPath, 'utf8');
   assert.match(workflowContent, /platforms;android-36/);
@@ -309,5 +340,5 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /geoip\.dat/);
   assert.match(workflowContent, /geosite\.dat/);
   assert.match(workflowContent, /gradle assembleRelease assembleDebug/);
-  assert.match(workflowContent, /v2rayNG-RuFlow-android16\.apk/);
+  assert.match(workflowContent, /ekstremistov-net-android16\.apk/);
 });

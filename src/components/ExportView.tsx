@@ -157,18 +157,18 @@ export const ExportView: React.FC<ExportViewProps> = ({
             <Smartphone className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1.5">
               <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 amoled:text-white">
-                v2rayNG RuFlow — Android 16 (API 36) · Material 3 · True Dark AMOLED + Логирование ошибок
+                экстремистов.net — Android 16 (API 36) · Material 3 · True Dark AMOLED + Логирование ошибок
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-400 amoled:text-zinc-400 leading-relaxed">
-                Проект переведён на открытую базу <strong>2dust/v2rayNG</strong> и ядро{' '}
+                Нативное Android-приложение на базе <strong>2dust/v2rayNG</strong> и ядра{' '}
                 <span className="font-mono text-xs text-slate-800 dark:text-slate-200 amoled:text-zinc-200">libv2ray.aar</span>{' '}
                 (<strong>AndroidLibXrayLite</strong>) с автозагрузкой{' '}
                 <span className="font-mono text-xs text-slate-800 dark:text-slate-200 amoled:text-zinc-200">geoip.dat / geosite.dat</span>,
-                дизайном v2rayNG + <strong>Material 3 + True Dark AMOLED</strong> и встроенным логгером крашей и ошибок{' '}
+                кнопками <strong>«Выключить»</strong> и <strong>«Откл. на 15 мин»</strong> в уведомлении, обходом РФ + Android Auto и логгером{' '}
                 <span className="font-mono text-xs text-slate-800 dark:text-slate-200 amoled:text-zinc-200">DiagnosticLogger.kt</span>.
                 GitHub Actions автоматически собирает подписанный{' '}
                 <span className="font-mono text-xs text-emerald-700 dark:text-emerald-400">
-                  v2rayNG-RuFlow-android16.apk
+                  ekstremistov-net-android16.apk
                 </span>
                 .
               </p>
@@ -177,7 +177,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
           <a
             href="/api/android-project.zip"
-            download="v2rayNG-RuFlow-android16-github.zip"
+            download="ekstremistov-net-android16-github.zip"
             data-testid="download-android-zip-btn"
             className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
@@ -211,7 +211,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
               3. Скачайте APK и тестируйте с логами
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 amoled:text-zinc-400 leading-relaxed">
-              Заберите <span className="font-mono">v2rayNG-RuFlow-android16.apk</span> из <strong>Releases</strong>. Вкладка <strong>«Логи»</strong> внутри приложения копирует полный отчёт об ошибках в 1 клик.
+              Заберите <span className="font-mono">ekstremistov-net-android16.apk</span> из <strong>Releases</strong>. Вкладка <strong>«Логи»</strong> внутри приложения копирует полный отчёт об ошибках в 1 клик.
             </p>
           </div>
         </div>
