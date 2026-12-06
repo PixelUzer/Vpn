@@ -3,73 +3,17 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Stylized Roskomnadzor heraldic golden eagle crest + telecom globe emblem -->
-    <!-- Imperial top crown -->
+    <!-- Official geometric Roskomnadzor emblem adapted cleanly into Android 108dp adaptive icon safe zone (25..83) -->
+    <!-- Top-left bright blue chevron (#1E8ECE) -->
     <path
-        android:fillColor="#F0C850"
-        android:pathData="M50,25 L54,21 L58,25 L56.5,29 L51.5,29 Z" />
-    <!-- Left and right small crowns -->
+        android:fillColor="#1E8ECE"
+        android:pathData="M37.43,66.43 L25.00,54.00 L54.00,25.00 L66.43,37.43 L60.21,43.64 L54.00,37.43 L37.43,54.00 L43.64,60.21 Z" />
+    <!-- Bottom-right deep navy chevron (#0B4680) -->
     <path
-        android:fillColor="#F0C850"
-        android:pathData="M41.5,31 L44,28.5 L46.5,31 L45.5,33.5 L42.5,33.5 Z" />
+        android:fillColor="#0B4680"
+        android:pathData="M70.57,41.57 L83.00,54.00 L54.00,83.00 L41.57,70.57 L47.79,64.36 L54.00,70.57 L70.57,54.00 L64.36,47.79 Z" />
+    <!-- Central deep navy diamond (#0B4680) -->
     <path
-        android:fillColor="#F0C850"
-        android:pathData="M61.5,31 L64,28.5 L66.5,31 L65.5,33.5 L62.5,33.5 Z" />
-
-    <!-- Left spread heraldic wing -->
-    <path
-        android:fillColor="#E8BE4B"
-        android:pathData="M43,43 L25,35 L28,41 L23,43 L28,47.5 L24.5,51 L31,53.5 L28,58 L38,57 L43,53 Z" />
-    <!-- Right spread heraldic wing -->
-    <path
-        android:fillColor="#E8BE4B"
-        android:pathData="M65,43 L83,35 L80,41 L85,43 L80,47.5 L83.5,51 L77,53.5 L80,58 L70,57 L65,53 Z" />
-
-    <!-- Eagle necks and heads facing outward -->
-    <path
-        android:fillColor="#F0C850"
-        android:pathData="M48,43 L44,36 L40,36.5 L42.5,39 L44.5,44 Z" />
-    <path
-        android:fillColor="#F0C850"
-        android:pathData="M60,43 L64,36 L68,36.5 L65.5,39 L63.5,44 Z" />
-
-    <!-- Heraldic tail feathers & talons -->
-    <path
-        android:fillColor="#D9AB38"
-        android:pathData="M46,66 L41,75 L47,73 L54,82 L61,73 L67,75 L62,66 Z" />
-
-    <!-- Central golden shield border -->
-    <path
-        android:fillColor="#F0C850"
-        android:pathData="M41,42 L67,42 L67,56 C67,65 60.5,71.5 54,74 C47.5,71.5 41,65 41,56 Z" />
-    <!-- Inner navy shield body -->
-    <path
-        android:fillColor="#082859"
-        android:pathData="M43.2,44.2 L64.8,44.2 L64.8,55.5 C64.8,63.2 59.3,68.8 54,71.1 C48.7,68.8 43.2,63.2 43.2,55.5 Z" />
-
-    <!-- Communications globe inside shield -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,47.5A9,9 0 1,1 53.99,47.5Z"
-        android:strokeWidth="1.5"
-        android:strokeColor="#FFFFFF" />
-    <!-- Globe meridians and equator -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M45,56.5 L63,56.5 M54,47.5 L54,65.5"
-        android:strokeWidth="1.2"
-        android:strokeColor="#FFFFFF" />
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,47.5 C50,51 50,62 54,65.5 M54,47.5 C58,51 58,62 54,65.5"
-        android:strokeWidth="1.1"
-        android:strokeColor="#93C5FD" />
-
-    <!-- Golden telecom lightning / broadcast waves crossing the shield -->
-    <path
-        android:fillColor="#F0C850"
-        android:pathData="M34,63 L41,58 L39.5,61.5 L44,61 L36.5,66.5 L38,63.2 Z" />
-    <path
-        android:fillColor="#F0C850"
-        android:pathData="M74,63 L67,58 L68.5,61.5 L64,61 L71.5,66.5 L70,63.2 Z" />
+        android:fillColor="#0B4680"
+        android:pathData="M45.71,54.00 L54.00,45.71 L62.29,54.00 L54.00,62.29 Z" />
 </vector>

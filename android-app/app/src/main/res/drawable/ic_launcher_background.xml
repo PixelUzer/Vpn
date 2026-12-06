@@ -3,18 +3,8 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep official Roskomnadzor heraldic navy blue background -->
+    <!-- Clean crisp white background matching the official Roskomnadzor emblem -->
     <path
-        android:fillColor="#09306B"
+        android:fillColor="#FFFFFF"
         android:pathData="M0,0h108v108h-108z" />
-    <!-- Subtle ceremonial royal-blue inner medallion glow -->
-    <path
-        android:fillColor="#0E4491"
-        android:pathData="M54,14A40,40 0 1,1 53.99,14Z" />
-    <!-- Fine golden heraldic outer ring -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,19A35,35 0 1,1 53.99,19Z"
-        android:strokeWidth="1.4"
-        android:strokeColor="#E8BE4B" />
 </vector>

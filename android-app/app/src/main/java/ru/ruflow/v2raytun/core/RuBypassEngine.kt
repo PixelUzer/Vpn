@@ -17,22 +17,154 @@ object RuBypassEngine {
 
     private const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
 
+    /**
+     * Strict safety denylist: apps that are blocked/restricted in Russia, foreign messengers,
+     * social networks, AI tools, streaming services, browsers, and VPN clients.
+     * These are NEVER auto-added to VPN bypass under any heuristic.
+     */
+    private val neverAutoBypassPrefixes: List<String> = listOf(
+        "ru.ruflow.v2raytun",
+        "org.telegram",
+        "org.thunderdog",
+        "tw.nekomimi",
+        "com.discord",
+        "com.instagram",
+        "com.facebook",
+        "com.whatsapp",
+        "com.twitter",
+        "com.x",
+        "com.google.android.youtube",
+        "com.google.android.apps.youtube",
+        "com.openai",
+        "com.anthropic",
+        "com.google.android.apps.bard",
+        "com.netflix",
+        "com.spotify",
+        "com.linkedin",
+        "com.viber",
+        "com.zhiliaoapp.musically",
+        "com.ss.android.ugc",
+        "com.soundcloud",
+        "com.pinterest",
+        "com.reddit",
+        "com.snapchat",
+        "com.patreon",
+        "tv.twitch",
+        "com.github",
+        "com.medium",
+        "com.quora",
+        "org.mozilla",
+        "com.android.chrome",
+        "com.opera",
+        "com.brave",
+        "com.vivaldi",
+        "com.cloudflare",
+        "com.wireguard",
+        "org.amnezia",
+        "com.v2ray",
+        "app.hiddify",
+        "io.nekohasekai",
+        "com.proton",
+        "com.nordvpn",
+        "com.surfshark",
+        "com.adguard"
+    )
+
     private val knownRussianCatalog: Map<String, Pair<String, String>> = mapOf(
+        // Авто и навигация
         ANDROID_AUTO_PACKAGE to ("Android Auto" to "Авто и навигация"),
+
+        // Умный дом (по умолчанию в обходе VPN для стабильной локальной и облачной работы устройств)
+        "com.tuya.smart" to ("Tuya Smart" to "Умный дом"),
+        "com.tuya.smartlife" to ("Smart Life (Tuya)" to "Умный дом"),
+        "com.est.camelionsmarthome" to ("Camelion Smart Home" to "Умный дом"),
+        "com.google.android.apps.chromecast.app" to ("Google Home" to "Умный дом"),
+        "com.samsung.android.oneconnect" to ("Samsung SmartThings" to "Умный дом"),
+        "com.yandex.iot" to ("Дом с Алисой" to "Умный дом"),
+        "com.xiaomi.smarthome" to ("Xiaomi Home (Mi Home)" to "Умный дом"),
+        "com.lumiunited.aqarahome" to ("Aqara Home" to "Умный дом"),
+        "com.coolkit" to ("eWeLink" to "Умный дом"),
+        "com.tplink.iot" to ("TP-Link Tapo" to "Умный дом"),
+        "com.tplink.kasa_android" to ("TP-Link Kasa" to "Умный дом"),
+        "com.digma.smartlife" to ("Digma SmartLife" to "Умный дом"),
+        "com.rubetek.client" to ("Rubetek Умный дом" to "Умный дом"),
+        "ru.sberdevices.salute" to ("Сбер Салют (Умный дом)" to "Умный дом"),
+        "io.homeassistant.companion.android" to ("Home Assistant" to "Умный дом"),
+
+        // Госуслуги, медицина, образование и городские сервисы
         "ru.rostel" to ("Госуслуги" to "Госуслуги и госструктуры"),
         "ru.mos.app" to ("Моя Москва (mos.ru)" to "Госуслуги и госструктуры"),
         "ru.nalog.lkfl" to ("Налоги ФЛ (ФНС)" to "Госуслуги и госструктуры"),
         "com.octopod.russianpost.client.android" to ("Почта России" to "Госуслуги и госструктуры"),
+        "info.emias" to ("ЕМИАС.ИНФО" to "Медицина и город"),
+        "ru.mos.emias" to ("ЕМИАС.ИНФО" to "Медицина и город"),
+        "ru.emias.info" to ("ЕМИАС.ИНФО" to "Медицина и город"),
+        "com.museums.apk" to ("Музеи. Парки. Усадьбы." to "Образование и досуг"),
+        "ru.mos.museums" to ("Музеи. Парки. Усадьбы." to "Образование и досуг"),
+        "com.simplecdz.app" to ("Симпл ЦДЗ" to "Образование и досуг"),
+        "ru.simplecdz.app" to ("Симпл ЦДЗ" to "Образование и досуг"),
+        "com.cdz.simple" to ("Симпл ЦДЗ" to "Образование и досуг"),
+        "ru.mos.school" to ("МЭШ Дневник" to "Образование и досуг"),
+
+        // Аптеки и медицина
+        "com.platfomni.apteka366" to ("Аптеки 36,6" to "Аптеки и здоровье"),
+        "ru.npv.apteka366" to ("Аптеки 36,6" to "Аптеки и здоровье"),
+        "com.apteka.ru" to ("Аптека.ру" to "Аптеки и здоровье"),
+        "com.zdravcity.app" to ("Здравсити" to "Аптеки и здоровье"),
+        "com.gorzdrav.app" to ("Горздрав" to "Аптеки и здоровье"),
+        "com.rigla.app" to ("Ригла" to "Аптеки и здоровье"),
+        "com.invitro.app" to ("Инвитро" to "Аптеки и здоровье"),
+        "com.gemotest.app" to ("Гемотест" to "Аптеки и здоровье"),
+
+        // Банки и финансы
         "ru.sberbankmobile" to ("Сбербанк Онлайн" to "Банки и финансы"),
         "com.idamob.tinkoff.android" to ("Т-Банк (Тинькофф)" to "Банки и финансы"),
         "ru.vtb24.mobilebanking.android" to ("ВТБ Онлайн" to "Банки и финансы"),
         "ru.alfabank.mobile.android" to ("Альфа-Банк" to "Банки и финансы"),
         "ru.gazprombank.android.mobilebank.app" to ("Газпромбанк" to "Банки и финансы"),
         "ru.nspk.sbpay" to ("СБПэй" to "Банки и финансы"),
-        "com.avito.android" to ("Авито" to "Маркетплейсы и сервисы"),
-        "ru.ozon.app.android" to ("Ozon" to "Маркетплейсы и сервисы"),
-        "com.wildberries.ru" to ("Wildberries" to "Маркетплейсы и сервисы"),
-        "ru.beru.android" to ("Яндекс Маркет" to "Маркетплейсы и сервисы"),
+        "ru.rocketbank.r2d2" to ("Рокетбанк" to "Банки и финансы"),
+        "ru.rocketbank.app" to ("Рокетбанк" to "Банки и финансы"),
+        "com.rocketbank.app" to ("Рокетбанк" to "Банки и финансы"),
+        "ru.sovcombank.rocket" to ("Рокетбанк" to "Банки и финансы"),
+        "com.raiffeisen.dbo" to ("Райффайзен Банк" to "Банки и финансы"),
+        "com.yoomoney.app" to ("ЮMoney" to "Банки и финансы"),
+        "com.ozonbank.app" to ("Ozon Банк" to "Банки и финансы"),
+        "com.mtsbank.app" to ("МТС Банк" to "Банки и финансы"),
+        "com.pochtabank.app" to ("Почта Банк" to "Банки и финансы"),
+
+        // Магазины, еда, маркетплейсы и доставка
+        "com.avito.android" to ("Авито" to "Маркетплейсы и магазины"),
+        "ru.ozon.app.android" to ("Ozon" to "Маркетплейсы и магазины"),
+        "com.wildberries.ru" to ("Wildberries" to "Маркетплейсы и магазины"),
+        "ru.beru.android" to ("Яндекс Маркет" to "Маркетплейсы и магазины"),
+        "com.icemobile.lenta.prod" to ("Лента" to "Маркетплейсы и магазины"),
+        "com.lenta.online" to ("Лента Онлайн" to "Маркетплейсы и магазины"),
+        "ru.lenta.app" to ("Лента" to "Маркетплейсы и магазины"),
+        "com.apegroup.mcdonaldsrussia" to ("Вкусно — и точка" to "Еда и доставка"),
+        "ru.mcdonalds.app" to ("Вкусно — и точка" to "Еда и доставка"),
+        "ru.vkusnoitochka.app" to ("Вкусно — и точка" to "Еда и доставка"),
+        "com.logistic.sdek" to ("СДЭК" to "Доставка и логистика"),
+        "com.cdek.mobile" to ("СДЭК" to "Доставка и логистика"),
+        "com.cdek.shopping" to ("CDEK.Shopping" to "Доставка и логистика"),
+        "com.boxberry.app" to ("Boxberry" to "Доставка и логистика"),
+        "com.pyaterochka.app.android" to ("Пятёрочка" to "Маркетплейсы и магазины"),
+        "com.perekrestok.app" to ("Перекрёсток" to "Маркетплейсы и магазины"),
+        "com.magnit.magnitapp" to ("Магнит" to "Маркетплейсы и магазины"),
+        "com.vkusvill" to ("ВкусВилл" to "Маркетплейсы и магазины"),
+        "com.samokat.app" to ("Самокат" to "Еда и доставка"),
+        "com.deliveryclub" to ("Маркет Деливери" to "Еда и доставка"),
+        "com.dodopizza.app" to ("Додо Пицца" to "Еда и доставка"),
+        "com.burgerking.russia" to ("Бургер Кинг" to "Еда и доставка"),
+        "com.rostics.app" to ("Rostic's" to "Еда и доставка"),
+        "com.mvideo.app" to ("М.Видео" to "Маркетплейсы и магазины"),
+        "com.dns.shop" to ("DNS" to "Маркетплейсы и магазины"),
+        "com.citilink.app" to ("Ситилинк" to "Маркетплейсы и магазины"),
+        "com.detmir.app" to ("Детский мир" to "Маркетплейсы и магазины"),
+        "com.sportmaster.app" to ("Спортмастер" to "Маркетплейсы и магазины"),
+        "com.goldapple.app" to ("Золотое Яблоко" to "Маркетплейсы и магазины"),
+
+        // Экосистемы и соцсети РФ
         "com.vkontakte.android" to ("ВКонтакте" to "Экосистемы и соцсети"),
         "ru.yandex.taxi" to ("Яндекс Go" to "Экосистемы и соцсети"),
         "ru.yandex.yandexmaps" to ("Яндекс Карты" to "Экосистемы и соцсети"),
@@ -40,11 +172,18 @@ object RuBypassEngine {
         "ru.dublgis.dgismobile" to ("2ГИС" to "Экосистемы и соцсети"),
         "ru.mail.mailapp" to ("Почта Mail.ru" to "Экосистемы и соцсети"),
         "ru.ok.android" to ("Одноклассники" to "Экосистемы и соцсети"),
+
+        // Связь и транспорт
         "ru.mts.mymts" to ("Мой МТС" to "Связь и транспорт"),
         "ru.megafon.mlk" to ("МегаФон" to "Связь и транспорт"),
-        "ru.rzd.pass" to ("РЖД Пассажирам" to "Связь и транспорт")
+        "ru.rzd.pass" to ("РЖД Пассажирам" to "Связь и транспорт"),
+        "com.whoosh.app" to ("Whoosh" to "Связь и транспорт"),
+        "com.delimobil.app" to ("Делимобиль" to "Связь и транспорт"),
+        "com.citydrive.app" to ("Ситидрайв" to "Связь и транспорт"),
+        "com.belkacar.app" to ("BelkaCar" to "Связь и транспорт")
     )
 
+    // Narrow, unambiguous Russian / Smart Home package tokens ONLY (never generic English words)
     private val russianBrandTokens: List<Pair<String, String>> = listOf(
         "sber" to "Банки и финансы",
         "tinkoff" to "Банки и финансы",
@@ -53,16 +192,40 @@ object RuBypassEngine {
         "alfabank" to "Банки и финансы",
         "gazprombank" to "Банки и финансы",
         "sovcombank" to "Банки и финансы",
+        "rocketbank" to "Банки и финансы",
+        "raiffeisen" to "Банки и финансы",
+        "pochtabank" to "Банки и финансы",
+        "mtsbank" to "Банки и финансы",
+        "yoomoney" to "Банки и финансы",
         "nspk" to "Банки и финансы",
         "gosuslugi" to "Госуслуги и госструктуры",
         "rostel" to "Госуслуги и госструктуры",
         "nalog" to "Госуслуги и госструктуры",
         "russianpost" to "Госуслуги и госструктуры",
-        "avito" to "Маркетплейсы и сервисы",
-        "ozon" to "Маркетплейсы и сервисы",
-        "wildberries" to "Маркетплейсы и сервисы",
-        "kuper" to "Маркетплейсы и сервисы",
-        "lamoda" to "Маркетплейсы и сервисы",
+        "emias" to "Медицина и город",
+        "apteka366" to "Аптеки и здоровье",
+        "zdravcity" to "Аптеки и здоровье",
+        "gorzdrav" to "Аптеки и здоровье",
+        "vkusnoitochka" to "Еда и доставка",
+        "mcdonaldsrussia" to "Еда и доставка",
+        "sdek" to "Доставка и логистика",
+        "cdek" to "Доставка и логистика",
+        "boxberry" to "Доставка и логистика",
+        "simplecdz" to "Образование и досуг",
+        "avito" to "Маркетплейсы и магазины",
+        "ozon" to "Маркетплейсы и магазины",
+        "wildberries" to "Маркетплейсы и магазины",
+        "pyaterochka" to "Маркетплейсы и магазины",
+        "perekrestok" to "Маркетплейсы и магазины",
+        "vkusvill" to "Маркетплейсы и магазины",
+        "samokat" to "Еда и доставка",
+        "kuper" to "Маркетплейсы и магазины",
+        "lamoda" to "Маркетплейсы и магазины",
+        "sportmaster" to "Маркетплейсы и магазины",
+        "detmir" to "Маркетплейсы и магазины",
+        "citilink" to "Маркетплейсы и магазины",
+        "mvideo" to "Маркетплейсы и магазины",
+        "goldapple" to "Маркетплейсы и магазины",
         "yandex" to "Экосистемы и соцсети",
         "vkontakte" to "Экосистемы и соцсети",
         "vkvideo" to "Экосистемы и соцсети",
@@ -74,7 +237,14 @@ object RuBypassEngine {
         "mts" to "Связь и транспорт",
         "megafon" to "Связь и транспорт",
         "beeline" to "Связь и транспорт",
-        "rzd" to "Связь и транспорт"
+        "rzd" to "Связь и транспорт",
+        "delimobil" to "Связь и транспорт",
+        "citydrive" to "Связь и транспорт",
+        "belkacar" to "Связь и транспорт",
+        "mosgortrans" to "Связь и транспорт",
+        "mosmetro" to "Связь и транспорт",
+        "camelionsmarthome" to "Умный дом",
+        "tuya.smart" to "Умный дом"
     )
 
     val defaultDomainRules: List<RuDomainRule> = listOf(
@@ -97,16 +267,71 @@ object RuBypassEngine {
         RuDomainRule("dom-2gis", "2gis.com", "domain", "Карты 2ГИС (.com)")
     )
 
+    private fun isNeverAutoBypassed(packageName: String): Boolean {
+        val lower = packageName.lowercase()
+        if (neverAutoBypassPrefixes.any { lower == it || lower.startsWith("$it.") }) {
+            return true
+        }
+        // Protect all com.google.* services (YouTube, Gemini, Play, Drive, etc.) EXCEPT Android Auto and Google Home
+        if (lower.startsWith("com.google.")) {
+            val isAllowedGoogle = lower == ANDROID_AUTO_PACKAGE ||
+                lower.startsWith("com.google.android.apps.auto.") ||
+                lower == "com.google.android.apps.chromecast.app"
+            if (!isAllowedGoogle) return true
+        }
+        return false
+    }
+
+    /**
+     * Matches specific Russian / Smart Home app display names for apps whose package IDs vary
+     * across RuStore / Google Play / sideloaded APKs (e.g. Симпл ЦДЗ, Рокетбанк, Лента, 36.6, ЕМИАС).
+     * Never runs on packages matched by [isNeverAutoBypassed].
+     */
+    private fun matchKnownRussianOrSmartHomeLabel(rawLabel: String): Pair<String, String>? {
+        val label = rawLabel.trim().lowercase().replace('ё', 'е')
+        if (label.isEmpty()) return null
+
+        return when {
+            label.contains("вкусно — и точка") || label.contains("вкусно и точка") || label.contains("вкусно - и точка") ->
+                "Еда и доставка" to "Автоопределение по названию (Вкусно — и точка)"
+            label.contains("емиас") || label.contains("emias") ->
+                "Медицина и город" to "Автоопределение по названию (ЕМИАС)"
+            label == "36.6" || label == "36,6" || label.startsWith("36.6 ") || label.startsWith("36,6 ") || (label.contains("аптек") && (label.contains("36.6") || label.contains("36,6"))) ->
+                "Аптеки и здоровье" to "Автоопределение по названию (Аптеки 36,6)"
+            label == "лента" || label.startsWith("лента ") || label.startsWith("лента.") || label.startsWith("лента-") || label.startsWith("лента–") ->
+                "Маркетплейсы и магазины" to "Автоопределение по названию (Лента)"
+            label.contains("музеи. парки") || label.contains("музеи парки") || label.contains("парки. усадьбы") || label.contains("парки усадьбы") ->
+                "Образование и досуг" to "Автоопределение по названию (Музеи. Парки. Усадьбы.)"
+            label.contains("рокетбанк") || label.contains("рокет банк") || label == "рокет" || label.startsWith("рокет ") || label.startsWith("рокет:") || label.startsWith("рокет–") || label.startsWith("рокет—") ->
+                "Банки и финансы" to "Автоопределение по названию (Рокетбанк)"
+            label == "сдэк" || label.startsWith("сдэк ") || label.startsWith("сдэк:") || label.contains("cdek") ->
+                "Доставка и логистика" to "Автоопределение по названию (СДЭК)"
+            label.contains("симпл цдз") || label.contains("simple цдз") || label.contains("simple cdz") || label.contains("simplecdz") || label == "цдз" ->
+                "Образование и досуг" to "Автоопределение по названию (Симпл ЦДЗ)"
+            label.contains("tuya smart") || label == "smart life" || label.startsWith("smart life ") ->
+                "Умный дом" to "Автообход: Умный дом (Tuya)"
+            label.contains("camelion") && (label.contains("smart") || label.contains("умн")) ->
+                "Умный дом" to "Автообход: Умный дом (Camelion)"
+            label == "google home" ->
+                "Умный дом" to "Автообход: Умный дом (Google Home)"
+            label == "smartthings" || label == "samsung smartthings" ->
+                "Умный дом" to "Автообход: Умный дом (SmartThings)"
+            label.contains("умный дом") || label.contains("дом с алисой") ->
+                "Умный дом" to "Автообход: Умный дом"
+            else -> null
+        }
+    }
+
     fun isRussianPackage(packageName: String): Pair<Boolean, String?> {
         val lower = packageName.lowercase()
-        if (lower == "ru.ruflow.v2raytun" || lower == "ru.ruflow.v2raytun.debug") {
+        if (isNeverAutoBypassed(lower)) {
             return false to null
         }
         if (lower == ANDROID_AUTO_PACKAGE || lower.startsWith("com.google.android.apps.auto.")) {
             return true to "Автообход Android Auto"
         }
         knownRussianCatalog[lower]?.let { (_, cat) ->
-            return true to "Встроенная база РФ ($cat)"
+            return true to "Встроенная база ($cat)"
         }
         if (lower.startsWith("ru.") || lower.endsWith(".ru") || lower.contains(".ru.")) {
             val tokenMatch = russianBrandTokens.firstOrNull { lower.contains(it.first) }
@@ -178,10 +403,11 @@ object RuBypassEngine {
 
     /**
      * Scans ONLY actually installed apps on the phone:
-     * - Russian apps (ru.*, known RU catalog, brand signatures)
+     * - Russian apps (exact catalog, ru.*, unambiguous brand tokens, narrow RU display labels)
+     * - Smart Home apps by default (Tuya Smart, Camelion Smart Home, Google Home, SmartThings, etc.)
      * - Android Auto (com.google.android.projection.gearhead / com.google.android.apps.auto.*)
      * - User-added custom apps persisted in SharedPreferences
-     * Uninstalled catalog apps are NEVER shown.
+     * Never auto-adds blocked/restricted foreign services. Uninstalled catalog apps are NEVER shown.
      */
     fun scanInstalledRussianApps(context: Context): List<RussianApp> {
         val pm = context.packageManager
@@ -195,20 +421,28 @@ object RuBypassEngine {
             val pkg = appInfo.packageName
             if (pkg == context.packageName) continue
 
-            val (isAutoRuOrAuto, autoReason) = isRussianPackage(pkg)
-            val isUserCustom = customPackages.contains(pkg)
-            if (!isAutoRuOrAuto && !isUserCustom) continue
-
             val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
                 .getOrDefault(pkg)
                 .ifBlank { pkg }
+
+            val (isAutoByPkg, pkgReason) = isRussianPackage(pkg)
+            val labelMatch = if (!isAutoByPkg && !isNeverAutoBypassed(pkg)) {
+                matchKnownRussianOrSmartHomeLabel(label)
+            } else {
+                null
+            }
+            val isAutoDetected = isAutoByPkg || labelMatch != null
+            val isUserCustom = customPackages.contains(pkg)
+            if (!isAutoDetected && !isUserCustom) continue
+
             val catalogEntry = knownRussianCatalog[pkg.lowercase()]
             val isAndroidAuto = pkg.equals(ANDROID_AUTO_PACKAGE, ignoreCase = true) ||
                 pkg.lowercase().startsWith("com.google.android.apps.auto.")
             val category = when {
                 isAndroidAuto -> "Авто и навигация"
-                isUserCustom && !isAutoRuOrAuto -> "Добавлено вручную"
+                isUserCustom && !isAutoDetected -> "Добавлено вручную"
                 catalogEntry != null -> catalogEntry.second
+                labelMatch != null -> labelMatch.first
                 else -> russianBrandTokens.firstOrNull { pkg.lowercase().contains(it.first) }?.second
                     ?: "Российские приложения"
             }
@@ -217,20 +451,22 @@ object RuBypassEngine {
                 packageName = pkg,
                 appName = catalogEntry?.first ?: label,
                 category = category,
-                reason = if (isUserCustom && !isAutoRuOrAuto) {
-                    "Добавлено пользователем"
-                } else {
-                    autoReason ?: "Автоопределение РФ"
+                reason = when {
+                    isUserCustom && !isAutoDetected -> "Добавлено пользователем"
+                    pkgReason != null -> pkgReason
+                    labelMatch != null -> labelMatch.second
+                    else -> "Автоопределение РФ"
                 },
                 bypassVpn = !disabledPackages.contains(pkg),
                 isInstalled = true,
-                isCustom = isUserCustom && !isAutoRuOrAuto
+                isCustom = isUserCustom && !isAutoDetected
             )
         }
 
         return detected.values.sortedWith(
             compareByDescending<RussianApp> { it.isCustom }
                 .thenByDescending { it.packageName == ANDROID_AUTO_PACKAGE }
+                .thenByDescending { it.category == "Умный дом" }
                 .thenBy { it.appName.lowercase() }
         )
     }

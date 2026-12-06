@@ -67,11 +67,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.RUFLOW_KEY_PASSWORD }}
         run: |
           KEYSTORE_PATH="${{ runner.temp }}/ruflow-release.jks"
+          REPO_KEYSTORE_B64="android-app/app/signing/ekstremistov-release.jks.b64"
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-            echo "store_password=$KEYSTORE_PASSWORD" >> "$GITHUB_OUTPUT"
-            echo "key_alias=${KEY_ALIAS:-ruflow}" >> "$GITHUB_OUTPUT"
-            echo "key_password=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_OUTPUT"
+            STORE_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="${KEY_ALIAS:-ruflow}"
+            KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          elif [ -f "$REPO_KEYSTORE_B64" ]; then
+            # Persistent signing certificate so every future APK installs directly over the previous version without uninstalling
+            base64 --decode "$REPO_KEYSTORE_B64" > "$KEYSTORE_PATH"
+            STORE_PASS="ruflow16amoled"
+            ALIAS="ruflow"
+            KEY_PASS="ruflow16amoled"
           else
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_PATH" \
@@ -82,17 +89,27 @@ jobs:
               -alias ruflow \
               -storepass ruflow16amoled \
               -keypass ruflow16amoled \
-              -dname "CN=ekstremistov.net, OU=Android16, O=EkstremistovNet, L=Moscow, C=RU"
-            echo "store_password=ruflow16amoled" >> "$GITHUB_OUTPUT"
-            echo "key_alias=ruflow" >> "$GITHUB_OUTPUT"
-            echo "key_password=ruflow16amoled" >> "$GITHUB_OUTPUT"
+              -dname "CN=Ekstremistov.net, OU=Android16, O=EkstremistovNet, L=Moscow, C=RU"
+            STORE_PASS="ruflow16amoled"
+            ALIAS="ruflow"
+            KEY_PASS="ruflow16amoled"
           fi
+          keytool -list -keystore "$KEYSTORE_PATH" -storetype PKCS12 -storepass "$STORE_PASS" | head -n 10
+          VERSION_CODE=$((160 + ${{ github.run_number }}))
+          VERSION_NAME="2.1.${{ github.run_number }}-android16-amoled"
           echo "store_file=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+          echo "store_password=$STORE_PASS" >> "$GITHUB_OUTPUT"
+          echo "key_alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Build Signed Release & Debug APKs (Android 16 / API 36)
         working-directory: android-app
         run: |
           gradle assembleRelease assembleDebug --stacktrace \
+            -PruflowVersionCode="${{ steps.keystore.outputs.version_code }}" \
+            -PruflowVersionName="${{ steps.keystore.outputs.version_name }}" \
             -PruflowStoreFile="${{ steps.keystore.outputs.store_file }}" \
             -PruflowStorePassword="${{ steps.keystore.outputs.store_password }}" \
             -PruflowKeyAlias="${{ steps.keystore.outputs.key_alias }}" \
@@ -118,18 +135,17 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'android16-latest' }}
-          name: экстремистов.net (Android 16 · Material 3 AMOLED)
+          name: Экстремистов.net (Android 16 · Material 3 AMOLED)
           body: |
-            Автоматическая сборка нативного Android-клиента **экстремистов.net** на открытом ядре **`2dust/AndroidLibXrayLite` (`libv2ray.aar`)** под **Android 16 (API 36, 16 KB alignment)** в стиле **v2rayNG + Material 3 + True Dark AMOLED**.
+            Автоматическая сборка нативного Android-клиента **Экстремистов.net** на открытом ядре **`2dust/AndroidLibXrayLite` (`libv2ray.aar`)** под **Android 16 (API 36, 16 KB alignment)** в стиле **v2rayNG + Material 3 + True Dark AMOLED**.
 
             ### Что внутри APK:
-            - Открытое ядро Xray-core v26 (`libv2ray.aar` от `2dust/AndroidLibXrayLite`) с нативным `tun`-inbound + встроенные `geoip.dat` и `geosite.dat`
-            - Кнопки **«Выключить»** и **«Откл. на 15 мин»** прямо в уведомлении VPN (с автоподключением через 15 минут и кнопкой «Включить сейчас»)
-            - Стиль v2rayNG с Material 3 (включая Dynamic Color) и True Dark AMOLED (`#000000`)
-            - Крупная кнопка Включить/Выключить VPN, реальный Xray-пинг серверов (`measureOutboundDelay`) с проверкой интернета и плавный `LazyColumn` на 250–1000+ профилей
-            - Автообход только установленных российских приложений, **Android Auto** и любых выбранных пользователем приложений + российских сайтов (`.ru`, `.рф`, `.su`, `.moscow`, `geosite:category-ru`, `geoip:ru`)
-            - Watchdog (Telegram + Google) с автопереключением и полным отключением VPN при отсутствии рабочих конфигов
-            - Встроенное логирование крашей и ошибок (`Диагностика и логи`)
+            - Постоянный ключ подписи и автоинкремент `versionCode` — все следующие обновления ставятся поверх без удаления приложения и с сохранением подписок и настроек
+            - Две отдельные плитки быстрых настроек (Quick Settings Tiles): **Экстремистов.net** (полное вкл/выкл VPN) и **Пауза VPN** (пауза на выбранное в настройках время)
+            - Нативная поддержка протокола **Hysteria2** (`hysteria2://` / `hy2://`), VLESS, VMess, Trojan, Shadowsocks через Xray-core v26 + встроенные `geoip.dat` и `geosite.dat`
+            - Настройка приоритета автопереключения (серверы РФ/Москва в самый конец очереди при сбое без изменения основного списка) и выбор времени паузы VPN из уведомления
+            - Корректный автозапуск Always-On VPN после перезагрузки телефона
+            - Автообход установленных российских приложений, **Android Auto** и пользовательских приложений + российских сайтов (`.ru`, `.рф`, `.su`, `.moscow`, `geosite:category-ru`, `geoip:ru`)
           files: |
             dist-apk/ekstremistov-net-android16.apk
             dist-apk/ekstremistov-net-android16-debug.apk

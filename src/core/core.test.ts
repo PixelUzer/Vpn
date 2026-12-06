@@ -297,6 +297,19 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
 
   const bypassContent = fs.readFileSync(bypassPath, 'utf8');
   assert.match(bypassContent, /com\.google\.android\.projection\.gearhead/);
+  assert.match(bypassContent, /com\.tuya\.smart/);
+  assert.match(bypassContent, /com\.est\.camelionsmarthome/);
+  assert.match(bypassContent, /com\.google\.android\.apps\.chromecast\.app/);
+  assert.match(bypassContent, /com\.samsung\.android\.oneconnect/);
+  assert.match(bypassContent, /com\.platfomni\.apteka366/);
+  assert.match(bypassContent, /com\.apegroup\.mcdonaldsrussia/);
+  assert.match(bypassContent, /info\.emias/);
+  assert.match(bypassContent, /com\.icemobile\.lenta\.prod/);
+  assert.match(bypassContent, /com\.museums\.apk/);
+  assert.match(bypassContent, /ru\.rocketbank\.r2d2/);
+  assert.match(bypassContent, /com\.logistic\.sdek/);
+  assert.match(bypassContent, /симпл цдз/);
+  assert.match(bypassContent, /neverAutoBypassPrefixes/);
   assert.match(bypassContent, /scanAllInstalledApps/);
   assert.match(bypassContent, /isRussiaServer/);
   assert.match(bypassContent, /москва/);
@@ -316,14 +329,32 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
 
   const stringsPath = path.join(root, 'android-app/app/src/main/res/values/strings.xml');
   const stringsContent = fs.readFileSync(stringsPath, 'utf8');
-  assert.match(stringsContent, /экстремистов\.net/);
+  assert.match(stringsContent, />Экстремистов\.net</);
+  assert.match(stringsContent, /qs_tile_toggle_label/);
+  assert.match(stringsContent, /qs_tile_pause_label/);
 
   const iconFgPath = path.join(root, 'android-app/app/src/main/res/drawable/ic_launcher_foreground.xml');
   const iconBgPath = path.join(root, 'android-app/app/src/main/res/drawable/ic_launcher_background.xml');
+  const iconMonoPath = path.join(root, 'android-app/app/src/main/res/drawable/ic_launcher_monochrome.xml');
   const iconFgContent = fs.readFileSync(iconFgPath, 'utf8');
   const iconBgContent = fs.readFileSync(iconBgPath, 'utf8');
-  assert.match(iconBgContent, /#09306B/);
-  assert.match(iconFgContent, /#F0C850/);
+  const iconMonoContent = fs.readFileSync(iconMonoPath, 'utf8');
+  assert.match(iconBgContent, /#FFFFFF/);
+  assert.match(iconFgContent, /#1E8ECE/);
+  assert.match(iconFgContent, /#0B4680/);
+  assert.match(iconMonoContent, /#FFFFFF/);
+
+  const qsTilesPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/VpnQuickSettingsTiles.kt');
+  const qsTilesContent = fs.readFileSync(qsTilesPath, 'utf8');
+  assert.match(qsTilesContent, /class VpnToggleTileService : TileService/);
+  assert.match(qsTilesContent, /class VpnPauseTileService : TileService/);
+  assert.match(qsTilesContent, /QuickSettingsTileUpdater/);
+  assert.match(manifestContent, /VpnToggleTileService/);
+  assert.match(manifestContent, /VpnPauseTileService/);
+  assert.match(manifestContent, /BIND_QUICK_SETTINGS_TILE/);
+
+  const keystoreB64Path = path.join(root, 'android-app/app/signing/ekstremistov-release.jks.b64');
+  assert.ok(fs.existsSync(keystoreB64Path), 'Missing persistent signing keystore base64 file');
 
   const vpnServiceContent = fs.readFileSync(vpnServicePath, 'utf8');
   assert.match(vpnServiceContent, /ACTION_PAUSE_15M/);
@@ -331,6 +362,7 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /hydrateFromStorage/);
   assert.match(vpnServiceContent, /deprioritizeRussiaInFailover/);
   assert.match(vpnServiceContent, /pauseDurationMinutes/);
+  assert.match(vpnServiceContent, /QuickSettingsTileUpdater\.requestUpdateAll/);
   assert.match(vpnServiceContent, /Откл\. на \$pauseMinutes мин/);
   assert.match(vpnServiceContent, /Выключить/);
   assert.match(vpnServiceContent, /Включить сейчас/);
@@ -340,6 +372,8 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /AndroidLibXrayLite\/releases\/latest\/download\/libv2ray\.aar/);
   assert.match(workflowContent, /geoip\.dat/);
   assert.match(workflowContent, /geosite\.dat/);
+  assert.match(workflowContent, /ekstremistov-release\.jks\.b64/);
+  assert.match(workflowContent, /ruflowVersionCode/);
   assert.match(workflowContent, /gradle assembleRelease assembleDebug/);
   assert.match(workflowContent, /ekstremistov-net-android16\.apk/);
 });

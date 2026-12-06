@@ -14,8 +14,10 @@ android {
         applicationId = "ru.ruflow.v2raytun"
         minSdk = 26
         targetSdk = 36
-        versionCode = 160
-        versionName = "2.0.0-android16-amoled"
+        versionCode = (project.findProperty("ruflowVersionCode") as String?)?.toIntOrNull() ?: 161
+        versionName = (project.findProperty("ruflowVersionName") as String?)
+            ?.takeIf { it.isNotBlank() }
+            ?: "2.1.0-android16-amoled"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -27,6 +29,7 @@ android {
             val storeFileProp = project.findProperty("ruflowStoreFile") as String?
             if (!storeFileProp.isNullOrBlank()) {
                 storeFile = File(storeFileProp)
+                storeType = "PKCS12"
                 storePassword = (project.findProperty("ruflowStorePassword") as String?) ?: ""
                 keyAlias = (project.findProperty("ruflowKeyAlias") as String?) ?: "ruflow"
                 keyPassword = (project.findProperty("ruflowKeyPassword") as String?) ?: ""

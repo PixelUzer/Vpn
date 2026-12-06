@@ -2,6 +2,7 @@ package ru.ruflow.v2raytun
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.VpnService
@@ -23,6 +24,10 @@ import ru.ruflow.v2raytun.ui.MainViewModel
 import ru.ruflow.v2raytun.ui.theme.RuFlowTheme
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_AUTO_CONNECT = "ru.ruflow.v2raytun.EXTRA_AUTO_CONNECT"
+    }
 
     private val viewModel: MainViewModel by viewModels()
 
@@ -65,6 +70,21 @@ class MainActivity : ComponentActivity() {
                     onRequestStartVpn = { launchVpnWithConsent() }
                 )
             }
+        }
+
+        handleAutoConnectIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoConnectIntent(intent)
+    }
+
+    private fun handleAutoConnectIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true) {
+            intent.removeExtra(EXTRA_AUTO_CONNECT)
+            launchVpnWithConsent()
         }
     }
 

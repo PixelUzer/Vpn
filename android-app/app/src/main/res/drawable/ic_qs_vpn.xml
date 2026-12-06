@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Quick Settings tile icon: Roskomnadzor geometric emblem -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M6.29,16.29 L2.00,12.00 L12.00,2.00 L16.29,6.29 L14.14,8.43 L12.00,6.29 L6.29,12.00 L8.43,14.14 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M17.71,7.71 L22.00,12.00 L12.00,22.00 L7.71,17.71 L9.86,15.57 L12.00,17.71 L17.71,12.00 L15.57,9.86 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M9.14,12.00 L12.00,9.14 L14.86,12.00 L12.00,14.86 Z" />
+</vector>

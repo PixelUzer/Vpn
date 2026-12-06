@@ -245,9 +245,10 @@ class RuFlowVpnService : VpnService() {
                     // Android Always-On VPN booted before cellular/Wi-Fi initialized — wait gracefully instead of failing!
                     VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING)
                     VpnRuntimeState.setActiveServer(target)
+                    QuickSettingsTileUpdater.requestUpdateAll(this)
                     startForegroundCompat(
                         buildStatusNotification(
-                            title = "экстремистов.net · Ожидание сети...",
+                            title = "Экстремистов.net · Ожидание сети...",
                             text = "Автозапуск после перезагрузки · ${target.name}"
                         )
                     )
@@ -313,10 +314,11 @@ class RuFlowVpnService : VpnService() {
         val active = VpnRuntimeState.activeServer.value
         if (state == ConnectionState.CONNECTED && active != null) {
             updateStatusNotification(
-                title = "экстремистов.net · ${active.name}",
+                title = "Экстремистов.net · ${active.name}",
                 text = "В обходе $lastBypassedCount прил. · Watchdog TG/Google активен"
             )
         }
+        QuickSettingsTileUpdater.requestUpdateAll(this)
     }
 
     private fun pauseVpnForConfiguredDuration() {
@@ -340,6 +342,7 @@ class RuFlowVpnService : VpnService() {
 
         VpnRuntimeState.setPauseResumeAtMillis(resumeAtMillis)
         VpnRuntimeState.setConnectionState(ConnectionState.PAUSED)
+        QuickSettingsTileUpdater.requestUpdateAll(this)
         VpnRuntimeState.addLog(
             "info",
             "VPN отключён на $pauseMinutes мин. Автоматическое включение в $resumeTimeStr."
@@ -377,10 +380,11 @@ class RuFlowVpnService : VpnService() {
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING)
             VpnRuntimeState.setActiveServer(server)
             SubscriptionParser.saveActiveServerId(this, server.id)
+            QuickSettingsTileUpdater.requestUpdateAll(this)
 
             startForegroundCompat(
                 buildStatusNotification(
-                    title = "экстремистов.net · Подключение...",
+                    title = "Экстремистов.net · Подключение...",
                     text = "${server.name} · Обход РФ и Android Auto активен"
                 )
             )
@@ -391,7 +395,7 @@ class RuFlowVpnService : VpnService() {
             vpnInterface = null
 
             val builder = Builder()
-                .setSession("экстремистов.net · ${server.name}")
+                .setSession("Экстремистов.net · ${server.name}")
                 .setMtu(1500)
                 .addAddress("10.16.0.2", 30)
                 .addRoute("0.0.0.0", 0)
@@ -445,13 +449,14 @@ class RuFlowVpnService : VpnService() {
             }
 
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
+            QuickSettingsTileUpdater.requestUpdateAll(this)
             VpnRuntimeState.addLog(
                 "success",
                 "Подключён к «${server.name}» (${server.protocol.label}). В обходе: $bypassedCount прил. · TUN + Xray=ОК"
             )
 
             updateStatusNotification(
-                title = "экстремистов.net · ${server.name}",
+                title = "Экстремистов.net · ${server.name}",
                 text = "В обходе $bypassedCount прил. · Watchdog TG/Google активен"
             )
 
@@ -536,6 +541,7 @@ class RuFlowVpnService : VpnService() {
     private suspend fun attemptFailoverSwitch(reason: String) {
         VpnRuntimeState.hydrateFromStorage(this)
         VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING)
+        QuickSettingsTileUpdater.requestUpdateAll(this)
         val deprioritizeRu = VpnRuntimeState.watchdogSettings.deprioritizeRussiaInFailover
         VpnRuntimeState.addLog(
             "warning",
@@ -606,6 +612,7 @@ class RuFlowVpnService : VpnService() {
             VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED)
             VpnRuntimeState.addLog("info", message)
         }
+        QuickSettingsTileUpdater.requestUpdateAll(this)
 
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -697,7 +704,7 @@ class RuFlowVpnService : VpnService() {
 
         return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(android.R.drawable.ic_media_pause)
-            .setContentTitle("экстремистов.net · Пауза $pauseMinutes мин")
+            .setContentTitle("Экстремистов.net · Пауза $pauseMinutes мин")
             .setContentText(details)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -725,7 +732,7 @@ class RuFlowVpnService : VpnService() {
         )
         val alert = NotificationCompat.Builder(this, CHANNEL_ALERTS)
             .setSmallIcon(android.R.drawable.stat_notify_error)
-            .setContentTitle("экстремистов.net — нет рабочих серверов")
+            .setContentTitle("Экстремистов.net — нет рабочих серверов")
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)

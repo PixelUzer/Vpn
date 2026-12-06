@@ -32,6 +32,7 @@ import ru.ruflow.v2raytun.model.ThemeMode
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.model.WatchdogLogEntry
 import ru.ruflow.v2raytun.model.WatchdogSettings
+import ru.ruflow.v2raytun.vpn.QuickSettingsTileUpdater
 import ru.ruflow.v2raytun.vpn.RuFlowVpnService
 import ru.ruflow.v2raytun.vpn.VpnRuntimeState
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
@@ -279,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _watchdogSettings.value = sanitized
         SubscriptionParser.saveWatchdogSettings(getApplication(), sanitized)
         syncRuntimeConfig()
+        QuickSettingsTileUpdater.requestUpdateAll(getApplication())
         if (connectionState.value == ConnectionState.CONNECTED) {
             val ctx = getApplication<Application>()
             val intent = Intent(ctx, RuFlowVpnService::class.java).apply {

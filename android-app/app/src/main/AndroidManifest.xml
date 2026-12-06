@@ -42,6 +42,34 @@
                 android:value="v2rayng_xray_vpn_ru_bypass_watchdog" />
         </service>
 
+        <service
+            android:name=".vpn.VpnToggleTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_vpn"
+            android:label="@string/qs_tile_toggle_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <service
+            android:name=".vpn.VpnPauseTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_pause"
+            android:label="@string/qs_tile_pause_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

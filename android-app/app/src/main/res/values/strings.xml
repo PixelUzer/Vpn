@@ -1,3 +1,5 @@
 <resources>
-    <string name="app_name">экстремистов.net</string>
+    <string name="app_name">Экстремистов.net</string>
+    <string name="qs_tile_toggle_label">Экстремистов.net</string>
+    <string name="qs_tile_pause_label">Пауза VPN</string>
 </resources>

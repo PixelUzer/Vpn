@@ -145,7 +145,7 @@ fun MainAppScreen(
     }
 
     val tabTitle = when (selectedTab) {
-        0 -> "экстремистов.net"
+        0 -> "Экстремистов.net"
         1 -> "Приложения РФ"
         2 -> "Сайты РФ"
         3 -> "Настройки и тема"
@@ -817,7 +817,7 @@ private fun RussianAppsTab(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Обход VPN (РФ, Android Auto и свои)",
+                                text = "Обход VPN (РФ, Умный дом, Android Auto)",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp
                             )
