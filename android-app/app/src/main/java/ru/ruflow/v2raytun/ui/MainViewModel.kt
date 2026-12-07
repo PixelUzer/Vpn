@@ -20,6 +20,7 @@ import ru.ruflow.v2raytun.core.DiagnosticLogger
 import ru.ruflow.v2raytun.core.RuBypassEngine
 import ru.ruflow.v2raytun.core.ServerPinger
 import ru.ruflow.v2raytun.core.SubscriptionParser
+import ru.ruflow.v2raytun.model.ConfigGroup
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
 import ru.ruflow.v2raytun.model.DiagnosticLogRecord
@@ -39,6 +40,8 @@ import ru.ruflow.v2raytun.vpn.RuFlowVpnService
 import ru.ruflow.v2raytun.vpn.TgWsProxyBridge
 import ru.ruflow.v2raytun.vpn.VpnRuntimeState
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
+import java.net.URL
+import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -62,6 +65,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _servers = MutableStateFlow<List<VpnServer>>(emptyList())
     val servers: StateFlow<List<VpnServer>> = _servers.asStateFlow()
+
+    private val _configGroups = MutableStateFlow<List<ConfigGroup>>(emptyList())
+    val configGroups: StateFlow<List<ConfigGroup>> = _configGroups.asStateFlow()
+
+    private val _refreshingGroupId = MutableStateFlow<String?>(null)
+    val refreshingGroupId: StateFlow<String?> = _refreshingGroupId.asStateFlow()
 
     private val _russianApps = MutableStateFlow<List<RussianApp>>(emptyList())
     val russianApps: StateFlow<List<RussianApp>> = _russianApps.asStateFlow()
@@ -97,10 +106,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         DiagnosticLogger.init(application)
-        val loadedServers = applyByeDpiPinning(
-            SubscriptionParser.loadServers(application),
-            _watchdogSettings.value
-        )
+        val savedRegular = SubscriptionParser.loadServers(application)
+            .filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+        val savedGroups = SubscriptionParser.loadGroups(application)
+        val ensuredGroups = SubscriptionParser.ensureGroupsForServers(savedGroups, savedRegular)
+        if (ensuredGroups.size != savedGroups.size) {
+            SubscriptionParser.saveGroups(application, ensuredGroups)
+        }
+        _configGroups.value = ensuredGroups
+
+        val loadedServers = applyByeDpiPinning(savedRegular, _watchdogSettings.value)
         _servers.value = loadedServers
         VpnRuntimeState.serverPool = loadedServers
         if (VpnRuntimeState.activeServer.value == null && loadedServers.isNotEmpty()) {
@@ -163,7 +178,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         return runCatching {
             val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("экстремистов.net Diagnostic Report", report))
+            clipboard.setPrimaryClip(ClipData.newPlainText("Экстремистов.net Diagnostic Report", report))
             true
         }.onFailure { err ->
             DiagnosticLogger.error(LogCategory.SYSTEM, "Не удалось скопировать отчёт в буфер", err)
@@ -185,7 +200,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "экстремистов.net — отчёт об ошибках")
+                    putExtra(Intent.EXTRA_SUBJECT, "Экстремистов.net — отчёт об ошибках")
                     putExtra(Intent.EXTRA_TEXT, reportText)
                     putExtra(Intent.EXTRA_STREAM, uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -194,7 +209,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "экстремистов.net — отчёт об ошибках")
+                    putExtra(Intent.EXTRA_SUBJECT, "Экстремистов.net — отчёт об ошибках")
                     putExtra(Intent.EXTRA_TEXT, reportText)
                 }
                 activityContext.startActivity(Intent.createChooser(sendIntent, "Отправить лог диагностики"))
@@ -208,6 +223,226 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DiagnosticLogger.clearLogs()
         VpnRuntimeState.clearLogs()
         refreshSelfCheck()
+    }
+
+    fun exportAllConfigsToClipboard(): Int {
+        val uris = _servers.value
+            .filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+            .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (uris.isEmpty()) return 0
+        val ctx = getApplication<Application>()
+        return runCatching {
+            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Экстремистов.net Configs", uris.joinToString("\n")))
+            DiagnosticLogger.info(LogCategory.IMPORT, "Экспорт всех конфигов в буфер обмена: ${uris.size} шт.")
+            uris.size
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.IMPORT, "Ошибка экспорта конфигов в буфер", err)
+        }.getOrDefault(0)
+    }
+
+    fun exportGroupConfigsToClipboard(groupId: String): Int {
+        val uris = _servers.value
+            .filter { !VpnRuntimeState.isEmergencyProtocol(it.protocol) && it.groupId == groupId }
+            .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (uris.isEmpty()) return 0
+        val ctx = getApplication<Application>()
+        return runCatching {
+            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Экстремистов.net Group Configs", uris.joinToString("\n")))
+            DiagnosticLogger.info(LogCategory.IMPORT, "Экспорт группы в буфер обмена: ${uris.size} шт.")
+            uris.size
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.IMPORT, "Ошибка экспорта группы в буфер", err)
+        }.getOrDefault(0)
+    }
+
+    fun deleteAllConfigs() {
+        val active = VpnRuntimeState.activeServer.value
+        val activeIsRegular = active != null && !VpnRuntimeState.isEmergencyProtocol(active.protocol)
+        if (activeIsRegular && (connectionState.value == ConnectionState.CONNECTED ||
+                connectionState.value == ConnectionState.CONNECTING ||
+                connectionState.value == ConnectionState.SWITCHING)
+        ) {
+            stopVpnService()
+        }
+        val onlyEmergency = applyByeDpiPinning(emptyList(), _watchdogSettings.value)
+        _servers.value = onlyEmergency
+        _configGroups.value = emptyList()
+        VpnRuntimeState.serverPool = onlyEmergency
+        SubscriptionParser.saveServers(getApplication(), onlyEmergency)
+        SubscriptionParser.saveGroups(getApplication(), emptyList())
+        if (activeIsRegular) {
+            val next = onlyEmergency.firstOrNull()
+            VpnRuntimeState.setActiveServer(next)
+            SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
+        }
+        _pingSummary.value = null
+        DiagnosticLogger.info(LogCategory.IMPORT, "Все подписки и конфиги удалены пользователем")
+    }
+
+    fun deleteGroup(groupId: String) {
+        val targetGroup = _configGroups.value.firstOrNull { it.id == groupId }
+        val active = VpnRuntimeState.activeServer.value
+        val activeInGroup = active != null &&
+            !VpnRuntimeState.isEmergencyProtocol(active.protocol) &&
+            active.groupId == groupId
+        if (activeInGroup && (connectionState.value == ConnectionState.CONNECTED ||
+                connectionState.value == ConnectionState.CONNECTING ||
+                connectionState.value == ConnectionState.SWITCHING)
+        ) {
+            stopVpnService()
+        }
+
+        val updatedGroups = _configGroups.value.filterNot { it.id == groupId }
+        val remainingRegular = _servers.value.filter {
+            !VpnRuntimeState.isEmergencyProtocol(it.protocol) && it.groupId != groupId
+        }
+        val updatedServers = applyByeDpiPinning(remainingRegular, _watchdogSettings.value)
+        _configGroups.value = updatedGroups
+        _servers.value = updatedServers
+        VpnRuntimeState.serverPool = updatedServers
+        SubscriptionParser.saveGroups(getApplication(), updatedGroups)
+        SubscriptionParser.saveServers(getApplication(), updatedServers)
+
+        if (activeInGroup) {
+            val next = VpnRuntimeState.selectPreferredInitialServer(updatedServers)
+            VpnRuntimeState.setActiveServer(next)
+            SubscriptionParser.saveActiveServerId(getApplication(), next?.id)
+        }
+        DiagnosticLogger.info(
+            LogCategory.IMPORT,
+            "Удалена группа «${targetGroup?.profileTitle ?: targetGroup?.name ?: groupId}»"
+        )
+    }
+
+    fun refreshSubscription(groupId: String, onMessage: (String) -> Unit = {}) {
+        val group = _configGroups.value.firstOrNull { it.id == groupId && it.isSubscription } ?: return
+        val url = group.url?.trim().orEmpty()
+        if (url.isEmpty()) {
+            onMessage("У этой подписки отсутствует URL для обновления")
+            return
+        }
+        if (_refreshingGroupId.value != null) return
+
+        viewModelScope.launch {
+            _refreshingGroupId.value = groupId
+            try {
+                val msg = refreshSingleSubscriptionInternal(group, url)
+                onMessage(msg)
+            } finally {
+                _refreshingGroupId.value = null
+            }
+        }
+    }
+
+    fun refreshAllSubscriptions(onMessage: (String) -> Unit = {}) {
+        val subs = _configGroups.value.filter { it.isSubscription && !it.url.isNullOrBlank() }
+        if (subs.isEmpty()) {
+            onMessage("Нет добавленных подписок для обновления")
+            return
+        }
+        if (_refreshingGroupId.value != null) return
+
+        viewModelScope.launch {
+            var okCount = 0
+            var totalServers = 0
+            for (sub in subs) {
+                val url = sub.url?.trim().orEmpty()
+                if (url.isEmpty()) continue
+                _refreshingGroupId.value = sub.id
+                val result = refreshSingleSubscriptionInternal(sub, url)
+                if (!result.startsWith("Ошибка")) {
+                    okCount++
+                    totalServers += _servers.value.count { it.groupId == sub.id }
+                }
+            }
+            _refreshingGroupId.value = null
+            onMessage("Обновлено подписок: $okCount из ${subs.size} (серверов: $totalServers)")
+        }
+    }
+
+    private suspend fun refreshSingleSubscriptionInternal(group: ConfigGroup, url: String): String {
+        val fetchResult = SubscriptionParser.fetchSubscriptionUrl(url)
+        return fetchResult.fold(
+            onSuccess = { fetched ->
+                val resolvedTitle = fetched.profileTitle ?: group.profileTitle
+                val updatedGroup = group.copy(
+                    name = resolvedTitle ?: group.name,
+                    profileTitle = resolvedTitle,
+                    uploadBytes = fetched.uploadBytes ?: group.uploadBytes,
+                    downloadBytes = fetched.downloadBytes ?: group.downloadBytes,
+                    totalBytes = fetched.totalBytes ?: group.totalBytes,
+                    expireEpochSec = fetched.expireEpochSec ?: group.expireEpochSec,
+                    profileUpdateIntervalHours = fetched.profileUpdateIntervalHours ?: group.profileUpdateIntervalHours,
+                    supportUrl = fetched.supportUrl ?: group.supportUrl,
+                    webPageUrl = fetched.webPageUrl ?: group.webPageUrl,
+                    announceText = fetched.announceText ?: group.announceText,
+                    lastUpdatedMillis = System.currentTimeMillis()
+                )
+                val parsedFresh = SubscriptionParser.parseSubscriptionPayload(
+                    rawText = fetched.body,
+                    subscriptionName = updatedGroup.profileTitle ?: updatedGroup.name,
+                    groupId = group.id
+                )
+                if (parsedFresh.isEmpty()) {
+                    return@fold "Ошибка: подписка «${group.name}» вернула 0 рабочих конфигов"
+                }
+
+                // Reconcile without duplicates: preserve server IDs and ping metrics for unchanged rawUris
+                val oldByUri = _servers.value
+                    .filter { !VpnRuntimeState.isEmergencyProtocol(it.protocol) && it.groupId == group.id }
+                    .associateBy { SubscriptionParser.normalizeRawUri(it.rawUri) }
+
+                val reconciled = parsedFresh.map { fresh ->
+                    val prev = oldByUri[SubscriptionParser.normalizeRawUri(fresh.rawUri)]
+                    if (prev != null) {
+                        fresh.copy(
+                            id = prev.id,
+                            latencyMs = prev.latencyMs,
+                            status = prev.status,
+                            telegramOk = prev.telegramOk,
+                            googleOk = prev.googleOk
+                        )
+                    } else {
+                        fresh
+                    }
+                }
+
+                // Replace ONLY servers belonging to this subscription group (no duplicate accumulation!)
+                val otherRegular = _servers.value.filter {
+                    !VpnRuntimeState.isEmergencyProtocol(it.protocol) && it.groupId != group.id
+                }
+                val mergedServers = applyByeDpiPinning(reconciled + otherRegular, _watchdogSettings.value)
+                val updatedGroups = _configGroups.value.map { if (it.id == group.id) updatedGroup else it }
+
+                _configGroups.value = updatedGroups
+                _servers.value = mergedServers
+                VpnRuntimeState.serverPool = mergedServers
+                SubscriptionParser.saveGroups(getApplication(), updatedGroups)
+                SubscriptionParser.saveServers(getApplication(), mergedServers)
+
+                val currentActive = VpnRuntimeState.activeServer.value
+                if (currentActive != null && currentActive.groupId == group.id) {
+                    val kept = reconciled.firstOrNull { it.id == currentActive.id } ?: reconciled.firstOrNull()
+                    if (kept != null) {
+                        VpnRuntimeState.setActiveServer(kept)
+                        SubscriptionParser.saveActiveServerId(getApplication(), kept.id)
+                    }
+                }
+
+                val summary = "Подписка «${updatedGroup.name}» обновлена без дубликатов: ${reconciled.size} серверов"
+                VpnRuntimeState.addLog("success", summary)
+                summary
+            },
+            onFailure = { err ->
+                "Ошибка обновления «${group.name}»: ${err.message ?: "сбой сети"}"
+            }
+        )
     }
 
     fun rescanRussianApps() {
@@ -409,10 +644,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteServer(serverId: String) {
         if (serverId == ByeDpiCoreBridge.BYEDPI_SERVER_ID || serverId == TgWsProxyBridge.TG_WS_SERVER_ID) return
+        val removedServer = _servers.value.firstOrNull { it.id == serverId }
         val updated = applyByeDpiPinning(_servers.value.filterNot { it.id == serverId })
         _servers.value = updated
         VpnRuntimeState.serverPool = updated
         SubscriptionParser.saveServers(getApplication(), updated)
+
+        // Prune empty manual config group automatically (keep subscription groups so user can refresh)
+        if (removedServer != null) {
+            val group = _configGroups.value.firstOrNull { it.id == removedServer.groupId }
+            if (group != null && !group.isSubscription && updated.none { it.groupId == group.id }) {
+                val prunedGroups = _configGroups.value.filterNot { it.id == group.id }
+                _configGroups.value = prunedGroups
+                SubscriptionParser.saveGroups(getApplication(), prunedGroups)
+            }
+        }
+
         if (VpnRuntimeState.activeServer.value?.id == serverId) {
             val next = VpnRuntimeState.selectPreferredInitialServer(updated)
             VpnRuntimeState.setActiveServer(next)
@@ -578,28 +825,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importFromUrlOrText(input: String, subName: String, onDone: () -> Unit) {
+    fun importFromUrlOrText(input: String, groupName: String, onDone: (String) -> Unit) {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) {
             _importStatus.value = "Вставьте ссылку на подписку или конфиг (vless://, vmess://, trojan://, ss://)"
             return
         }
+        val isSubscriptionUrl = (trimmed.startsWith("http://") || trimmed.startsWith("https://")) &&
+            !trimmed.contains("\n")
+
         viewModelScope.launch {
             _isImporting.value = true
             _importStatus.value = null
-            val payloadResult = if (
-                (trimmed.startsWith("http://") || trimmed.startsWith("https://")) &&
-                !trimmed.contains("\n")
-            ) {
-                SubscriptionParser.fetchSubscriptionUrl(trimmed)
-            } else {
-                Result.success(trimmed)
-            }
 
-            payloadResult.onSuccess { rawPayload ->
+            if (isSubscriptionUrl) {
+                val existingSub = _configGroups.value.firstOrNull {
+                    it.isSubscription && it.url?.trim()?.equals(trimmed, ignoreCase = true) == true
+                }
+                if (existingSub != null) {
+                    val msg = refreshSingleSubscriptionInternal(existingSub, trimmed)
+                    _isImporting.value = false
+                    if (msg.startsWith("Ошибка")) {
+                        _importStatus.value = msg
+                    } else {
+                        onDone(msg)
+                    }
+                    return@launch
+                }
+
+                val fetchResult = SubscriptionParser.fetchSubscriptionUrl(trimmed)
+                fetchResult.onSuccess { fetched ->
+                    val fallbackHost = runCatching { URL(trimmed).host }.getOrNull().orEmpty().ifBlank { "Подписка" }
+                    val finalName = groupName.trim()
+                        .ifEmpty { fetched.profileTitle?.trim().orEmpty() }
+                        .ifEmpty { fallbackHost }
+                    val newGroup = ConfigGroup(
+                        id = "sub-${UUID.randomUUID()}",
+                        name = finalName,
+                        isSubscription = true,
+                        url = trimmed,
+                        profileTitle = fetched.profileTitle ?: finalName,
+                        uploadBytes = fetched.uploadBytes,
+                        downloadBytes = fetched.downloadBytes,
+                        totalBytes = fetched.totalBytes,
+                        expireEpochSec = fetched.expireEpochSec,
+                        profileUpdateIntervalHours = fetched.profileUpdateIntervalHours,
+                        supportUrl = fetched.supportUrl,
+                        webPageUrl = fetched.webPageUrl,
+                        announceText = fetched.announceText,
+                        lastUpdatedMillis = System.currentTimeMillis()
+                    )
+                    val parsed = SubscriptionParser.parseSubscriptionPayload(
+                        rawText = fetched.body,
+                        subscriptionName = newGroup.profileTitle ?: newGroup.name,
+                        groupId = newGroup.id
+                    )
+                    if (parsed.isEmpty()) {
+                        val msg = "В подписке не найдено поддерживаемых конфигов (vless/vmess/trojan/ss/hysteria2/awg)"
+                        _importStatus.value = msg
+                        DiagnosticLogger.warn(LogCategory.IMPORT, msg)
+                    } else {
+                        val existingRegular = _servers.value.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+                        val mergedServers = applyByeDpiPinning(parsed + existingRegular, _watchdogSettings.value)
+                        val updatedGroups = listOf(newGroup) + _configGroups.value
+                        _configGroups.value = updatedGroups
+                        _servers.value = mergedServers
+                        VpnRuntimeState.serverPool = mergedServers
+                        SubscriptionParser.saveGroups(getApplication(), updatedGroups)
+                        SubscriptionParser.saveServers(getApplication(), mergedServers)
+                        if (VpnRuntimeState.activeServer.value == null) {
+                            val first = parsed.first()
+                            VpnRuntimeState.setActiveServer(first)
+                            SubscriptionParser.saveActiveServerId(getApplication(), first.id)
+                        }
+                        val doneMsg = "Подписка «${newGroup.profileTitle ?: newGroup.name}»: добавлено ${parsed.size} серверов"
+                        VpnRuntimeState.addLog("success", doneMsg)
+                        _isImporting.value = false
+                        onDone(doneMsg)
+                        return@launch
+                    }
+                }.onFailure { err ->
+                    _importStatus.value = err.message ?: "Ошибка загрузки подписки"
+                }
+            } else {
+                val targetName = groupName.trim().ifEmpty { "Мои конфиги" }
+                val existingGroup = _configGroups.value.firstOrNull {
+                    !it.isSubscription && it.name.equals(targetName, ignoreCase = true)
+                }
+                val targetGroup = existingGroup ?: ConfigGroup(
+                    id = "grp-${UUID.randomUUID()}",
+                    name = targetName,
+                    isSubscription = false,
+                    lastUpdatedMillis = System.currentTimeMillis()
+                )
                 val parsed = SubscriptionParser.parseSubscriptionPayload(
-                    rawPayload,
-                    subName.trim().ifEmpty { "Подписка" }
+                    rawText = trimmed,
+                    subscriptionName = targetGroup.name,
+                    groupId = targetGroup.id
                 )
                 if (parsed.isEmpty()) {
                     val msg = "Не найдено поддерживаемых конфигов (vless/vmess/trojan/ss/hysteria2/awg)"
@@ -607,25 +929,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     DiagnosticLogger.warn(LogCategory.IMPORT, msg)
                 } else {
                     val existingRegular = _servers.value.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
-                    val merged = applyByeDpiPinning(parsed + existingRegular)
-                    _servers.value = merged
-                    VpnRuntimeState.serverPool = merged
-                    SubscriptionParser.saveServers(getApplication(), merged)
-                    if (VpnRuntimeState.activeServer.value == null) {
-                        val first = parsed.first()
+                    val existingUrisInGroup = existingRegular
+                        .filter { it.groupId == targetGroup.id }
+                        .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+                        .toHashSet()
+                    val freshUnique = parsed.filter {
+                        existingUrisInGroup.add(SubscriptionParser.normalizeRawUri(it.rawUri))
+                    }
+                    val skippedDups = parsed.size - freshUnique.size
+                    val updatedGroups = if (existingGroup != null) {
+                        _configGroups.value.map {
+                            if (it.id == targetGroup.id) it.copy(lastUpdatedMillis = System.currentTimeMillis()) else it
+                        }
+                    } else {
+                        listOf(targetGroup) + _configGroups.value
+                    }
+                    val mergedServers = applyByeDpiPinning(freshUnique + existingRegular, _watchdogSettings.value)
+                    _configGroups.value = updatedGroups
+                    _servers.value = mergedServers
+                    VpnRuntimeState.serverPool = mergedServers
+                    SubscriptionParser.saveGroups(getApplication(), updatedGroups)
+                    SubscriptionParser.saveServers(getApplication(), mergedServers)
+                    if (VpnRuntimeState.activeServer.value == null && freshUnique.isNotEmpty()) {
+                        val first = freshUnique.first()
                         VpnRuntimeState.setActiveServer(first)
                         SubscriptionParser.saveActiveServerId(getApplication(), first.id)
                     }
-                    VpnRuntimeState.addLog(
-                        "success",
-                        "Добавлено ${parsed.size} серверов из «${subName.ifBlank { "Импорт" }}»."
-                    )
+                    val doneMsg = if (skippedDups > 0) {
+                        "Группа «${targetGroup.name}»: добавлено ${freshUnique.size}, пропущено дубликатов: $skippedDups"
+                    } else {
+                        "Группа «${targetGroup.name}»: добавлено ${freshUnique.size} конфигов"
+                    }
+                    VpnRuntimeState.addLog("success", doneMsg)
                     _isImporting.value = false
-                    onDone()
+                    onDone(doneMsg)
                     return@launch
                 }
-            }.onFailure { err ->
-                _importStatus.value = err.message ?: "Ошибка загрузки подписки"
             }
             _isImporting.value = false
         }

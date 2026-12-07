@@ -27,10 +27,14 @@ object XrayConfigBuilder {
 
         root.put("log", JSONObject().put("loglevel", "error"))
 
+        val isByeDpi = server.protocol == VpnProtocol.BYEDPI
+        val isTgWsOnly = server.protocol == VpnProtocol.TG_WS_PROXY
+
         // Split DNS:
         // - Russian domains -> 77.88.8.8 (routed direct)
         // - VPN server hostname (if domain) -> localhost (system DNS direct)
-        // - All foreign domains -> 1.1.1.1 (routed through proxy via dns-in tag)
+        // - In ByeDPI mode -> TCP DNS (tcp://8.8.8.8) direct so DNS never stalls inside local SOCKS5
+        // - All foreign domains (normal VPN) -> 1.1.1.1 (routed through proxy via dns-in tag)
         val dnsServers = JSONArray().apply {
             if (!hostIsIp && server.host.isNotBlank()) {
                 put(
@@ -59,12 +63,27 @@ object XrayConfigBuilder {
                     put("skipFallback", true)
                 }
             )
-            put(
-                JSONObject().apply {
-                    put("address", "1.1.1.1")
-                    put("port", 53)
-                }
-            )
+            if (isByeDpi) {
+                put(
+                    JSONObject().apply {
+                        put("address", "tcp://8.8.8.8")
+                        put("port", 53)
+                    }
+                )
+                put(
+                    JSONObject().apply {
+                        put("address", "tcp://1.1.1.1")
+                        put("port", 53)
+                    }
+                )
+            } else {
+                put(
+                    JSONObject().apply {
+                        put("address", "1.1.1.1")
+                        put("port", 53)
+                    }
+                )
+            }
         }
         root.put(
             "dns",
@@ -121,8 +140,6 @@ object XrayConfigBuilder {
             )
         }
         root.put("inbounds", inbounds)
-
-        val isTgWsOnly = server.protocol == VpnProtocol.TG_WS_PROXY
 
         // Outbounds:
         // - For TG_WS_PROXY, default outbound is `direct` (all normal apps stay fast) and only Telegram
@@ -183,13 +200,13 @@ object XrayConfigBuilder {
                     put("outboundTag", "dns-out")
                 }
             )
-            // Send Xray's own DNS lookups for 1.1.1.1 / 8.8.8.8 through VPN proxy (or direct for TG WS mode)
+            // Send Xray's own DNS lookups for 1.1.1.1 / 8.8.8.8 through VPN proxy (or direct for TG WS / ByeDPI)
             put(
                 JSONObject().apply {
                     put("type", "field")
                     put("inboundTag", JSONArray().put("dns-in"))
                     put("ip", JSONArray().put("1.1.1.1").put("8.8.8.8"))
-                    put("outboundTag", if (isTgWsOnly) "direct" else "proxy")
+                    put("outboundTag", if (isTgWsOnly || isByeDpi) "direct" else "proxy")
                 }
             )
             // Send Russian DNS lookups directly
@@ -201,6 +218,18 @@ object XrayConfigBuilder {
                     put("outboundTag", "direct")
                 }
             )
+            // In ByeDPI mode: block QUIC (UDP/443) so YouTube/Chrome/browsers immediately fall back
+            // to TCP TLS 443 where ciadpi desync works reliably against TSPU throttling!
+            if (isByeDpi) {
+                put(
+                    JSONObject().apply {
+                        put("type", "field")
+                        put("network", "udp")
+                        put("port", "443")
+                        put("outboundTag", "block")
+                    }
+                )
+            }
             if (isTgWsOnly) {
                 // Route Telegram DC IP ranges and Telegram domains through local TgWsProxyBridge (127.0.0.1:10901)
                 put(
@@ -373,7 +402,7 @@ object XrayConfigBuilder {
                             JSONObject().apply {
                                 put("packets", "tlshello")
                                 put("length", "1-3")
-                                put("interval", "5-10")
+                                put("interval", "1-5")
                             }
                         )
                     }

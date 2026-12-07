@@ -22,13 +22,18 @@ object ByeDpiCoreBridge {
     const val BYEDPI_SERVER_ID = "builtin-byedpi-emergency"
     const val BYEDPI_HOST = "127.0.0.1"
     const val BYEDPI_PORT = 10899
-    const val DEFAULT_ARGS = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
+    const val DEFAULT_ARGS =
+        "--disorder 1 --tlsrec 1+s --mod-http=h,d --auto=torst --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s"
 
     val PRESETS: List<Pair<String, String>> = listOf(
-        "Авто (РФ)" to "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s",
-        "Disorder" to "--disorder 1 --auto=torst --tlsrec 1+s",
-        "OOB + TLS" to "--oob 1 --tlsrec 1+s --auto=torst",
-        "Fake TTL" to "--fake -1 --ttl 8 --auto=torst --tlsrec 1+s"
+        "YouTube Авто (РФ)" to "--disorder 1 --tlsrec 1+s --mod-http=h,d --auto=torst --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s",
+        "YouTube TLSRec+Split" to "--split 1 --tlsrec 1+s --mod-http=h,d --auto=torst --disorder 1 --tlsrec 1+s",
+        "YouTube Disorder 1+s" to "--disorder 1+s --tlsrec 1+s --auto=torst --split 2 --tlsrec 1+s",
+        "МТС / Билайн (OOB)" to "--oob 1 --tlsrec 1+s --mod-http=h,d --auto=torst --disorder 1 --tlsrec 1+s",
+        "МегаФон / T2 (Fake 8)" to "--fake -1 --ttl 8 --tlsrec 1+s --auto=torst --disorder 1 --tlsrec 1+s",
+        "Ростелеком (Fake 6)" to "--fake -1 --ttl 6 --split 1 --tlsrec 1+s --auto=torst --oob 1 --tlsrec 1+s",
+        "Мягкий (Split 2)" to "--split 2 --tlsrec 1+s --mod-http=h,d --auto=torst",
+        "Агрессивный (4-этап)" to "--disorder 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s --auto=torst --oob 1 --tlsrec 1+s --auto=torst --split 1 --disorder 3+s --tlsrec 1+s"
     )
 
     private enum class NativeBinding {
@@ -76,6 +81,7 @@ object ByeDpiCoreBridge {
             port = BYEDPI_PORT,
             rawUri = "byedpi://$BYEDPI_HOST:$BYEDPI_PORT?args=$encodedArgs",
             subscriptionName = "ByeDPI / ByeByeDPI · Локальный обход без VPN-сервера",
+            groupId = "builtin-emergency",
             latencyMs = existing?.latencyMs,
             status = existing?.status ?: ServerStatus.UNTESTED,
             telegramOk = existing?.telegramOk,

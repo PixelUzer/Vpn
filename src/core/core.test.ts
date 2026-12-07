@@ -463,4 +463,54 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(diagContent, /infoThrottled/);
   assert.match(diagContent, /flushPendingNow/);
   assert.match(byeDpiBridgeContent, /LogCategory\.BYEDPI/);
+
+  // 1. Subscriptions vs Config Groups, Export All, Delete All, Clean Deduplicated Refresh
+  assert.match(modelsContent, /data class ConfigGroup/);
+  assert.match(modelsContent, /data class SubscriptionFetchResult/);
+  assert.match(modelsContent, /val groupId: String/);
+  assert.match(subParserContent, /subscription-userinfo/);
+  assert.match(subParserContent, /profile-title/);
+  assert.match(subParserContent, /profile-update-interval/);
+  assert.match(subParserContent, /saveGroups/);
+  assert.match(subParserContent, /loadGroups/);
+  assert.match(subParserContent, /ensureGroupsForServers/);
+  assert.match(subParserContent, /normalizeRawUri/);
+
+  assert.match(viewModelContent, /exportAllConfigsToClipboard/);
+  assert.match(viewModelContent, /exportGroupConfigsToClipboard/);
+  assert.match(viewModelContent, /deleteAllConfigs/);
+  assert.match(viewModelContent, /deleteGroup/);
+  assert.match(viewModelContent, /refreshSubscription/);
+  assert.match(viewModelContent, /refreshAllSubscriptions/);
+
+  assert.match(mainScreenContent, /SubscriptionGroupHeaderCard/);
+  assert.match(mainScreenContent, /ManualConfigGroupHeaderCard/);
+  assert.match(mainScreenContent, /Экспорт всех/);
+  assert.match(mainScreenContent, /Удалить все/);
+  assert.match(mainScreenContent, /Обновить подписки/);
+  assert.match(mainScreenContent, /Название группы конфигов/);
+  assert.match(mainScreenContent, /LinearProgressIndicator/);
+
+  // 2. TG WS Proxy routing-loop fix (protect before connect) & rich failure logging
+  assert.match(tgWsContent, /setSocketProtector/);
+  assert.match(tgWsContent, /protector\?\.invoke\(raw\)/);
+  assert.match(tgWsContent, /socketProtector\?\.invoke\(remote\)/);
+  assert.match(tgWsContent, /Inet4Address/);
+  assert.match(tgWsContent, /149\.154\.167\.220/);
+  assert.match(tgWsContent, /SNIHostName\(wsHost\)/);
+  assert.match(tgWsContent, /GET \/apiws HTTP\/1\.1/);
+  assert.match(tgWsContent, /Sec-WebSocket-Protocol: binary/);
+  assert.match(tgWsContent, /httpStatusLine/);
+  assert.match(vpnServiceContent, /TgWsProxyBridge\.setSocketProtector \{ sock -> protect\(sock\) \}/);
+  assert.match(vpnServiceContent, /protector = \{ sock -> protect\(sock\) \}/);
+
+  // 3. ByeDPI YouTube QUIC block + direct TCP DNS + 8 proven RU presets
+  assert.match(xrayConfigContent, /put\("network", "udp"\)/);
+  assert.match(xrayConfigContent, /put\("port", "443"\)/);
+  assert.match(xrayConfigContent, /put\("outboundTag", "block"\)/);
+  assert.match(xrayConfigContent, /tcp:\/\/8\.8\.8\.8/);
+  assert.match(byeDpiBridgeContent, /YouTube Авто \(РФ\)/);
+  assert.match(byeDpiBridgeContent, /YouTube TLSRec\+Split/);
+  assert.match(byeDpiBridgeContent, /Ростелеком \(Fake 6\)/);
+  assert.match(byeDpiBridgeContent, /Агрессивный \(4-этап\)/);
 });

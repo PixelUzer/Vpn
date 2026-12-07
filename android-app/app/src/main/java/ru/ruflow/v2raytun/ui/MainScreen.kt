@@ -33,9 +33,13 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
@@ -52,6 +56,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -88,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import ru.ruflow.v2raytun.core.RuBypassEngine
+import ru.ruflow.v2raytun.model.ConfigGroup
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
 import ru.ruflow.v2raytun.model.DiagnosticLogRecord
@@ -121,6 +127,7 @@ fun MainAppScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showAddCustomAppDialog by remember { mutableStateOf(false) }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -131,6 +138,8 @@ fun MainAppScreen(
     val cutoffMessage by viewModel.cutoffMessage.collectAsState()
     val pauseResumeAtMillis by viewModel.pauseResumeAtMillis.collectAsState()
     val servers by viewModel.servers.collectAsState()
+    val configGroups by viewModel.configGroups.collectAsState()
+    val refreshingGroupId by viewModel.refreshingGroupId.collectAsState()
     val russianApps by viewModel.russianApps.collectAsState()
     val allInstalledApps by viewModel.allInstalledApps.collectAsState()
     val isLoadingInstalledApps by viewModel.isLoadingInstalledApps.collectAsState()
@@ -261,6 +270,8 @@ fun MainAppScreen(
                     pauseResumeAtMillis = pauseResumeAtMillis,
                     pauseDurationMinutes = watchdogSettings.pauseDurationMinutes,
                     servers = servers,
+                    configGroups = configGroups,
+                    refreshingGroupId = refreshingGroupId,
                     isPinging = isPinging,
                     pingingServerId = pingingServerId,
                     pingSummary = pingSummary,
@@ -280,6 +291,39 @@ fun MainAppScreen(
                     onPingSingleServer = { viewModel.pingSingleServer(it) },
                     onSelectServer = { viewModel.selectServer(it) },
                     onDeleteServer = { viewModel.deleteServer(it) },
+                    onRefreshSubscription = { groupId ->
+                        viewModel.refreshSubscription(groupId) { msg ->
+                            coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
+                    onRefreshAllSubscriptions = {
+                        viewModel.refreshAllSubscriptions { msg ->
+                            coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
+                    onDeleteGroup = { groupId ->
+                        viewModel.deleteGroup(groupId)
+                        coroutineScope.launch { snackbarHostState.showSnackbar("Группа удалена") }
+                    },
+                    onExportGroup = { groupId ->
+                        val count = viewModel.exportGroupConfigsToClipboard(groupId)
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (count > 0) "Скопировано конфигов в буфер: $count"
+                                else "В группе нет конфигов для экспорта"
+                            )
+                        }
+                    },
+                    onExportAll = {
+                        val count = viewModel.exportAllConfigsToClipboard()
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (count > 0) "Все конфиги ($count шт.) скопированы в буфер обмена"
+                                else "Нет конфигов для экспорта"
+                            )
+                        }
+                    },
+                    onRequestDeleteAll = { showDeleteAllDialog = true },
                     onOpenImport = { showAddDialog = true },
                     onDismissCutoff = { viewModel.dismissCutoffBanner() }
                 )
@@ -337,8 +381,39 @@ fun MainAppScreen(
             errorText = importStatus,
             onDismiss = { showAddDialog = false },
             onSubmit = { urlOrConfigs, name ->
-                viewModel.importFromUrlOrText(urlOrConfigs, name) {
+                viewModel.importFromUrlOrText(urlOrConfigs, name) { msg ->
                     showAddDialog = false
+                    coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                }
+            }
+        )
+    }
+
+    if (showDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllDialog = false },
+            title = { Text("Удалить все конфиги?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Будут удалены все подписки и сохранённые конфиги. Экстренные модули (ByeDPI / TG WS Proxy), если включены в настройках, останутся на месте.",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteAllDialog = false
+                        viewModel.deleteAllConfigs()
+                        coroutineScope.launch { snackbarHostState.showSnackbar("Все конфиги и подписки удалены") }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CrimsonCutoff)
+                ) {
+                    Text("Удалить всё", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllDialog = false }) {
+                    Text("Отмена")
                 }
             }
         )
@@ -369,6 +444,8 @@ private fun HomeServersTab(
     pauseResumeAtMillis: Long?,
     pauseDurationMinutes: Int,
     servers: List<VpnServer>,
+    configGroups: List<ConfigGroup>,
+    refreshingGroupId: String?,
     isPinging: Boolean,
     pingingServerId: String?,
     pingSummary: String?,
@@ -379,10 +456,17 @@ private fun HomeServersTab(
     onPingSingleServer: (VpnServer) -> Unit,
     onSelectServer: (VpnServer) -> Unit,
     onDeleteServer: (String) -> Unit,
+    onRefreshSubscription: (String) -> Unit,
+    onRefreshAllSubscriptions: () -> Unit,
+    onDeleteGroup: (String) -> Unit,
+    onExportGroup: (String) -> Unit,
+    onExportAll: () -> Unit,
+    onRequestDeleteAll: () -> Unit,
     onOpenImport: () -> Unit,
     onDismissCutoff: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var collapsedGroupIds by remember { mutableStateOf(setOf<String>()) }
 
     val filteredServers = remember(servers, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -390,8 +474,36 @@ private fun HomeServersTab(
         else servers.filter {
             it.name.lowercase().contains(q) ||
                 it.host.lowercase().contains(q) ||
-                it.protocol.label.lowercase().contains(q)
+                it.protocol.label.lowercase().contains(q) ||
+                it.subscriptionName.lowercase().contains(q)
         }
+    }
+
+    val emergencyServers = remember(filteredServers) {
+        filteredServers.filter {
+            it.protocol == VpnProtocol.BYEDPI || it.protocol == VpnProtocol.TG_WS_PROXY
+        }
+    }
+    val regularServers = remember(servers) {
+        servers.filterNot {
+            it.protocol == VpnProtocol.BYEDPI || it.protocol == VpnProtocol.TG_WS_PROXY
+        }
+    }
+    val regularFilteredByGroup = remember(filteredServers) {
+        filteredServers
+            .filterNot { it.protocol == VpnProtocol.BYEDPI || it.protocol == VpnProtocol.TG_WS_PROXY }
+            .groupBy { it.groupId }
+    }
+    val hasSubscriptions = remember(configGroups) { configGroups.any { it.isSubscription } }
+    val orderedGroups = remember(configGroups, regularFilteredByGroup) {
+        val knownIds = configGroups.map { it.id }.toSet()
+        val orphanGroups = regularFilteredByGroup.keys
+            .filterNot { it in knownIds }
+            .map { orphanId ->
+                val sampleName = regularFilteredByGroup[orphanId]?.firstOrNull()?.subscriptionName ?: "Мои конфиги"
+                ConfigGroup(id = orphanId, name = sampleName, isSubscription = false)
+            }
+        (configGroups + orphanGroups).sortedByDescending { it.isSubscription }
     }
 
     val isConnected = connectionState == ConnectionState.CONNECTED
@@ -572,7 +684,7 @@ private fun HomeServersTab(
             }
         }
 
-        // v2rayNG-style Search + Ping toolbar
+        // v2rayNG-style Search + Ping toolbar + Bulk Config Management Row
         item(key = "ping_and_search") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -614,6 +726,63 @@ private fun HomeServersTab(
                         }
                     }
                 }
+
+                if (regularServers.isNotEmpty() || configGroups.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (hasSubscriptions) {
+                            FilledTonalButton(
+                                onClick = onRefreshAllSubscriptions,
+                                enabled = refreshingGroupId == null,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Обновить все подписки",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Обновить подписки", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onExportAll,
+                            enabled = regularServers.isNotEmpty(),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Экспортировать все конфиги",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Экспорт всех", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = onRequestDeleteAll,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, CrimsonCutoff.copy(alpha = 0.5f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Удалить все конфиги",
+                                tint = CrimsonCutoff,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Удалить все", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = CrimsonCutoff)
+                        }
+                    }
+                }
+
                 if (pingSummary != null) {
                     Text(
                         text = pingSummary,
@@ -624,8 +793,25 @@ private fun HomeServersTab(
             }
         }
 
-        // Virtualized LazyColumn in iconic v2rayNG Material 3 card style (smooth at 250–1000+ profiles)
-        if (servers.isEmpty()) {
+        // Pinned Emergency Modules (always above Subscriptions & Config Groups)
+        if (emergencyServers.isNotEmpty()) {
+            items(
+                items = emergencyServers,
+                key = { it.id }
+            ) { server ->
+                V2RayNgServerCard(
+                    server = server,
+                    isSelected = activeServer?.id == server.id,
+                    isTesting = pingingServerId == server.id,
+                    onClick = { onSelectServer(server) },
+                    onPingSingle = { onPingSingleServer(server) },
+                    onDelete = { onDeleteServer(server.id) }
+                )
+            }
+        }
+
+        // Empty State when no servers and no groups exist
+        if (servers.isEmpty() && configGroups.isEmpty()) {
             item(key = "empty_servers") {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -644,7 +830,7 @@ private fun HomeServersTab(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Нажмите «+ Добавить» в правом верхнем углу, чтобы импортировать подписку на 250+ серверов или вставить vless:// / vmess:// / trojan:// / ss://.",
+                            text = "Нажмите «+ Добавить» в правом верхнем углу, чтобы добавить подписку с автообновлением или группу отдельных конфигов (vless://, vmess://, trojan://, ss://).",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -659,21 +845,368 @@ private fun HomeServersTab(
                 }
             }
         } else {
-            items(
-                items = filteredServers,
-                key = { it.id }
-            ) { server ->
-                V2RayNgServerCard(
-                    server = server,
-                    isSelected = activeServer?.id == server.id,
-                    isTesting = pingingServerId == server.id,
-                    onClick = { onSelectServer(server) },
-                    onPingSingle = { onPingSingleServer(server) },
-                    onDelete = { onDeleteServer(server.id) }
-                )
+            // Grouped Subscriptions & Manual Config Groups
+            orderedGroups.forEach { group ->
+                val groupServers = regularFilteredByGroup[group.id].orEmpty()
+                if (searchQuery.isNotBlank() && groupServers.isEmpty()) return@forEach
+                val isCollapsed = group.id in collapsedGroupIds
+
+                item(key = "group_hdr_${group.id}") {
+                    if (group.isSubscription) {
+                        SubscriptionGroupHeaderCard(
+                            group = group,
+                            serverCount = groupServers.size,
+                            isCollapsed = isCollapsed,
+                            isRefreshing = refreshingGroupId == group.id,
+                            onToggleCollapse = {
+                                collapsedGroupIds = if (isCollapsed) collapsedGroupIds - group.id else collapsedGroupIds + group.id
+                            },
+                            onRefresh = { onRefreshSubscription(group.id) },
+                            onExport = { onExportGroup(group.id) },
+                            onDelete = { onDeleteGroup(group.id) }
+                        )
+                    } else {
+                        ManualConfigGroupHeaderCard(
+                            group = group,
+                            serverCount = groupServers.size,
+                            isCollapsed = isCollapsed,
+                            onToggleCollapse = {
+                                collapsedGroupIds = if (isCollapsed) collapsedGroupIds - group.id else collapsedGroupIds + group.id
+                            },
+                            onExport = { onExportGroup(group.id) },
+                            onDelete = { onDeleteGroup(group.id) }
+                        )
+                    }
+                }
+
+                if (!isCollapsed && groupServers.isNotEmpty()) {
+                    items(
+                        items = groupServers,
+                        key = { it.id }
+                    ) { server ->
+                        V2RayNgServerCard(
+                            server = server,
+                            isSelected = activeServer?.id == server.id,
+                            isTesting = pingingServerId == server.id,
+                            onClick = { onSelectServer(server) },
+                            onPingSingle = { onPingSingleServer(server) },
+                            onDelete = { onDeleteServer(server.id) }
+                        )
+                    }
+                }
             }
         }
     }
+}
+
+@Composable
+private fun SubscriptionGroupHeaderCard(
+    group: ConfigGroup,
+    serverCount: Int,
+    isCollapsed: Boolean,
+    isRefreshing: Boolean,
+    onToggleCollapse: () -> Unit,
+    onRefresh: () -> Unit,
+    onExport: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val displayTitle = group.profileTitle?.takeIf { it.isNotBlank() } ?: group.name
+    val usedBytes = (group.uploadBytes ?: 0L) + (group.downloadBytes ?: 0L)
+    val totalBytes = group.totalBytes ?: 0L
+    val hasTrafficInfo = group.uploadBytes != null || group.downloadBytes != null || totalBytes > 0L
+    val usageRatio = if (totalBytes > 0L) (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    val progressColor = when {
+        usageRatio >= 0.9f -> CrimsonCutoff
+        usageRatio >= 0.72f -> AmberWarning
+        else -> EmeraldConnected
+    }
+
+    val expiryLabel = remember(group.expireEpochSec) {
+        formatSubscriptionExpiryRu(group.expireEpochSec)
+    }
+    val updatedLabel = remember(group.lastUpdatedMillis) {
+        SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(group.lastUpdatedMillis))
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggleCollapse)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.RssFeed,
+                            contentDescription = "Подписка",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Подписка · $serverCount серв. · обн. $updatedLabel",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isRefreshing,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Обновить подписку",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onExport, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = "Скопировать конфиги подписки",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Удалить подписку",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Icon(
+                    imageVector = if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                    contentDescription = if (isCollapsed) "Развернуть" else "Свернуть",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            if (hasTrafficInfo || expiryLabel != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                if (hasTrafficInfo) {
+                    val usedText = formatBytesRu(usedBytes)
+                    val totalText = if (totalBytes > 0L) formatBytesRu(totalBytes) else "Безлимит"
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Трафик: $usedText / $totalText",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (totalBytes > 0L) {
+                            val remainingBytes = (totalBytes - usedBytes).coerceAtLeast(0L)
+                            Text(
+                                text = "осталось ${formatBytesRu(remainingBytes)}",
+                                fontSize = 11.sp,
+                                color = progressColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    if (totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { usageRatio },
+                            color = progressColor,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                        )
+                    }
+                }
+                if (expiryLabel != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = expiryLabel.first,
+                            fontSize = 12.sp,
+                            color = if (expiryLabel.second) CrimsonCutoff else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (group.profileUpdateIntervalHours != null) {
+                            Text(
+                                text = "интервал ${group.profileUpdateIntervalHours} ч",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!group.announceText.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = group.announceText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManualConfigGroupHeaderCard(
+    group: ConfigGroup,
+    serverCount: Int,
+    isCollapsed: Boolean,
+    onToggleCollapse: () -> Unit,
+    onExport: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggleCollapse)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = RoundedCornerShape(9.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier.size(32.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = "Группа конфигов",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = group.name,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Конфиги · $serverCount шт.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onExport, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = "Экспортировать группу",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Удалить группу",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Icon(
+                imageVector = if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                contentDescription = if (isCollapsed) "Развернуть" else "Свернуть",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+private fun formatBytesRu(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    val tb = gb * 1024.0
+    return when {
+        safe >= tb -> String.format(Locale.US, "%.2f ТБ", safe / tb)
+        safe >= gb -> String.format(Locale.US, "%.2f ГБ", safe / gb)
+        safe >= mb -> String.format(Locale.US, "%.1f МБ", safe / mb)
+        safe >= kb -> String.format(Locale.US, "%.0f КБ", safe / kb)
+        else -> "$safe Б"
+    }
+}
+
+private fun formatSubscriptionExpiryRu(expireEpochSec: Long?): Pair<String, Boolean>? {
+    if (expireEpochSec == null || expireEpochSec <= 0L) return null
+    val expireMs = expireEpochSec * 1000L
+    val dateStr = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(Date(expireMs))
+    val diffMs = expireMs - System.currentTimeMillis()
+    if (diffMs <= 0L) {
+        return "Истекла $dateStr" to true
+    }
+    val days = (diffMs / (24L * 60L * 60L * 1000L)).toInt()
+    val suffix = when {
+        days >= 1 -> "осталось $days дн."
+        else -> {
+            val hours = (diffMs / (60L * 60L * 1000L)).toInt().coerceAtLeast(1)
+            "осталось $hours ч."
+        }
+    }
+    return "Действует до $dateStr · $suffix" to (days <= 3)
 }
 
 @Composable
@@ -1686,17 +2219,34 @@ private fun AddSubscriptionDialog(
     onSubmit: (String, String) -> Unit
 ) {
     var inputText by remember { mutableStateOf("") }
-    var subName by remember { mutableStateOf("Моя подписка") }
+    var groupName by remember { mutableStateOf("") }
+
+    val looksLikeSubscriptionUrl = remember(inputText) {
+        val t = inputText.trim()
+        (t.startsWith("http://") || t.startsWith("https://")) && !t.contains("\n")
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Добавить сервер или подписку", fontWeight = FontWeight.Bold) },
+        title = { Text("Добавить подписку или конфиги", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
-                    value = subName,
-                    onValueChange = { subName = it },
-                    label = { Text("Название подписки") },
+                    value = groupName,
+                    onValueChange = { groupName = it },
+                    label = {
+                        Text(
+                            if (looksLikeSubscriptionUrl) "Название подписки (необяз.)"
+                            else "Название группы конфигов"
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            if (looksLikeSubscriptionUrl) "Подтянется из шапки подписки"
+                            else "Например: Мои конфиги",
+                            fontSize = 13.sp
+                        )
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -1710,6 +2260,15 @@ private fun AddSubscriptionDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+                Text(
+                    text = if (looksLikeSubscriptionUrl) {
+                        "Определена подписка: шапка с трафиком, сроком действия и названием подтянется автоматически. При обновлении дубликаты не создаются."
+                    } else {
+                        "Для списка отдельных конфигов сверху отобразится шапка с указанным названием группы."
+                    },
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (errorText != null) {
                     Text(text = errorText, color = CrimsonCutoff, fontSize = 12.sp)
                 }
@@ -1717,7 +2276,7 @@ private fun AddSubscriptionDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSubmit(inputText, subName) },
+                onClick = { onSubmit(inputText, groupName) },
                 enabled = !isImporting
             ) {
                 if (isImporting) {

@@ -84,6 +84,37 @@ data class CoreSelfCheck(
 )
 
 @Immutable
+data class ConfigGroup(
+    val id: String,
+    val name: String,
+    val isSubscription: Boolean,
+    val url: String? = null,
+    val profileTitle: String? = null,
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val expireEpochSec: Long? = null,
+    val profileUpdateIntervalHours: Int? = null,
+    val supportUrl: String? = null,
+    val webPageUrl: String? = null,
+    val announceText: String? = null,
+    val lastUpdatedMillis: Long = System.currentTimeMillis()
+)
+
+data class SubscriptionFetchResult(
+    val body: String,
+    val profileTitle: String? = null,
+    val uploadBytes: Long? = null,
+    val downloadBytes: Long? = null,
+    val totalBytes: Long? = null,
+    val expireEpochSec: Long? = null,
+    val profileUpdateIntervalHours: Int? = null,
+    val supportUrl: String? = null,
+    val webPageUrl: String? = null,
+    val announceText: String? = null
+)
+
+@Immutable
 data class VpnServer(
     val id: String,
     val name: String,
@@ -92,6 +123,7 @@ data class VpnServer(
     val port: Int,
     val rawUri: String,
     val subscriptionName: String = "Основная подписка",
+    val groupId: String = "default-configs",
     val latencyMs: Int? = null,
     val status: ServerStatus = ServerStatus.UNTESTED,
     val telegramOk: Boolean? = null,
@@ -138,7 +170,7 @@ data class WatchdogSettings(
     val pauseDurationMinutes: Int = 15,
     val experimentalFeaturesEnabled: Boolean = false,
     val byeDpiEmergencyEnabled: Boolean = false,
-    val byeDpiCmdArgs: String = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s",
+    val byeDpiCmdArgs: String = "--disorder 1 --tlsrec 1+s --mod-http=h,d --auto=torst --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s",
     val tgWsProxyEnabled: Boolean = false,
     val tgWsCustomCfDomain: String = "",
     val emergencyFallbackPriority: EmergencyFallbackPriority = EmergencyFallbackPriority.BYEDPI_FIRST

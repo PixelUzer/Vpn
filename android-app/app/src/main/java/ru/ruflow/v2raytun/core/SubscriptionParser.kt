@@ -6,9 +6,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import ru.ruflow.v2raytun.model.ConfigGroup
 import ru.ruflow.v2raytun.model.EmergencyFallbackPriority
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.ServerStatus
+import ru.ruflow.v2raytun.model.SubscriptionFetchResult
 import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.model.WatchdogSettings
@@ -19,30 +21,73 @@ import java.util.UUID
 
 object SubscriptionParser {
 
+    const val DEFAULT_MANUAL_GROUP_ID = "default-configs"
     private const val PREFS_NAME = "ruflow_servers_prefs"
     private const val KEY_SERVERS_JSON = "servers_json_v1"
+    private const val KEY_GROUPS_JSON = "config_groups_json_v1"
     private const val KEY_ACTIVE_SERVER_ID = "active_server_id_v1"
     private const val KEY_WATCHDOG_JSON = "watchdog_settings_v1"
 
-    suspend fun fetchSubscriptionUrl(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
+    private const val LEGACY_BYEDPI_DEFAULT_ARGS =
+        "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
+    private const val NEW_BYEDPI_DEFAULT_ARGS =
+        "--disorder 1 --tlsrec 1+s --mod-http=h,d --auto=torst --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s"
+
+    suspend fun fetchSubscriptionUrl(rawUrl: String): Result<SubscriptionFetchResult> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = rawUrl.trim()
             require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                 "Укажите ссылку, начинающуюся с http:// или https://"
             }
-            DiagnosticLogger.info(LogCategory.IMPORT, "Загрузка подписки по URL: ${trimmed.take(64)}...")
+            DiagnosticLogger.info(LogCategory.IMPORT, "Загрузка подписки по URL: ${trimmed.take(72)}...")
             val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 10000
-                setRequestProperty("User-Agent", "v2rayNG/1.9.30 RuFlow-Android16")
+                instanceFollowRedirects = true
+                connectTimeout = 9000
+                readTimeout = 12000
+                setRequestProperty("User-Agent", "v2rayTun/2.1 (Android 16; RuFlow)")
+                setRequestProperty("Accept", "*/*")
             }
             try {
                 val code = conn.responseCode
                 require(code in 200..299) { "Сервер подписки вернул HTTP $code" }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
-                DiagnosticLogger.info(LogCategory.IMPORT, "Подписка загружена: HTTP $code, ${body.length} байт")
-                body
+
+                val headers = HashMap<String, String>()
+                conn.headerFields?.forEach { (k, values) ->
+                    if (!k.isNullOrBlank() && !values.isNullOrEmpty()) {
+                        headers[k.lowercase()] = values.lastOrNull().orEmpty().trim()
+                    }
+                }
+
+                val profileTitle = decodeSubscriptionHeaderText(headers["profile-title"])
+                    ?: extractTitleFromBodyComments(body)
+                val announceText = decodeSubscriptionHeaderText(headers["announce"])
+                val updateIntervalHours = headers["profile-update-interval"]?.toIntOrNull()?.takeIf { it > 0 }
+                val supportUrl = headers["support-url"]?.takeIf { it.isNotBlank() }
+                val webPageUrl = headers["profile-web-page-url"]?.takeIf { it.isNotBlank() }
+
+                val userInfo = parseSubscriptionUserInfo(headers["subscription-userinfo"])
+
+                DiagnosticLogger.info(
+                    LogCategory.IMPORT,
+                    "Подписка загружена: HTTP $code, ${body.length} байт" +
+                        (profileTitle?.let { " · title=«$it»" } ?: "") +
+                        (userInfo.totalBytes?.let { " · limit=${it / (1024 * 1024)} МБ" } ?: "")
+                )
+
+                SubscriptionFetchResult(
+                    body = body,
+                    profileTitle = profileTitle,
+                    uploadBytes = userInfo.uploadBytes,
+                    downloadBytes = userInfo.downloadBytes,
+                    totalBytes = userInfo.totalBytes,
+                    expireEpochSec = userInfo.expireEpochSec,
+                    profileUpdateIntervalHours = updateIntervalHours,
+                    supportUrl = supportUrl,
+                    webPageUrl = webPageUrl,
+                    announceText = announceText
+                )
             } finally {
                 conn.disconnect()
             }
@@ -51,7 +96,70 @@ object SubscriptionParser {
         }
     }
 
-    fun parseSubscriptionPayload(rawText: String, subscriptionName: String = "Импорт"): List<VpnServer> {
+    private data class ParsedUserInfo(
+        val uploadBytes: Long? = null,
+        val downloadBytes: Long? = null,
+        val totalBytes: Long? = null,
+        val expireEpochSec: Long? = null
+    )
+
+    private fun parseSubscriptionUserInfo(rawHeader: String?): ParsedUserInfo {
+        if (rawHeader.isNullOrBlank()) return ParsedUserInfo()
+        var upload: Long? = null
+        var download: Long? = null
+        var total: Long? = null
+        var expire: Long? = null
+        for (part in rawHeader.split(";")) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            val key = part.substring(0, eq).trim().lowercase()
+            val value = part.substring(eq + 1).trim().toLongOrNull() ?: continue
+            when (key) {
+                "upload" -> upload = value
+                "download" -> download = value
+                "total" -> total = value
+                "expire" -> if (value > 0L) expire = value
+            }
+        }
+        return ParsedUserInfo(
+            uploadBytes = upload,
+            downloadBytes = download,
+            totalBytes = total,
+            expireEpochSec = expire
+        )
+    }
+
+    private fun decodeSubscriptionHeaderText(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val decoded = when {
+            trimmed.startsWith("base64:", ignoreCase = true) -> {
+                decodeBase64Safe(trimmed.substringAfter(":")) ?: trimmed
+            }
+            trimmed.contains("%") -> decodeUrlComponent(trimmed)
+            else -> trimmed
+        }
+        return decoded.trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractTitleFromBodyComments(body: String): String? {
+        val decodedBody = if (!containsKnownScheme(body)) decodeBase64Safe(body) ?: body else body
+        for (line in decodedBody.lineSequence().take(12)) {
+            val t = line.trim()
+            if (t.startsWith("#profile-title:", ignoreCase = true)) {
+                return decodeSubscriptionHeaderText(t.substringAfter(":"))
+            }
+        }
+        return null
+    }
+
+    fun normalizeRawUri(uri: String): String = uri.trim()
+
+    fun parseSubscriptionPayload(
+        rawText: String,
+        subscriptionName: String = "Импорт",
+        groupId: String = DEFAULT_MANUAL_GROUP_ID
+    ): List<VpnServer> {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return emptyList()
 
@@ -68,23 +176,25 @@ object SubscriptionParser {
             .toList()
 
         val result = ArrayList<VpnServer>(lines.size)
-        val seen = HashSet<String>()
+        val seenUris = HashSet<String>()
+        val seenSignatures = HashSet<String>()
         var skipped = 0
 
         for ((index, line) in lines.withIndex()) {
-            val parsed = parseSingleUri(line, subscriptionName, index + 1)
+            val parsed = parseSingleUri(line, subscriptionName, groupId, index + 1)
             if (parsed == null) {
                 skipped++
                 continue
             }
-            val dedupKey = "${parsed.protocol}:${parsed.host}:${parsed.port}:${parsed.name}"
-            if (seen.add(dedupKey)) {
+            val normalizedUri = normalizeRawUri(parsed.rawUri)
+            val signature = "${parsed.protocol}:${parsed.host}:${parsed.port}:${parsed.name}"
+            if (seenUris.add(normalizedUri) && seenSignatures.add(signature)) {
                 result.add(parsed)
             }
         }
         DiagnosticLogger.info(
             LogCategory.IMPORT,
-            "Парсинг «$subscriptionName»: распознано ${result.size} узлов, пропущено строк: $skipped"
+            "Парсинг «$subscriptionName»: распознано ${result.size} уник. узлов, пропущено строк: $skipped"
         )
         return result
     }
@@ -111,22 +221,22 @@ object SubscriptionParser {
         }.getOrNull()
     }
 
-    private fun parseSingleUri(uriStr: String, subName: String, seq: Int): VpnServer? {
+    private fun parseSingleUri(uriStr: String, subName: String, groupId: String, seq: Int): VpnServer? {
         val lower = uriStr.lowercase()
         return when {
-            lower.startsWith("vmess://") -> parseVmess(uriStr, subName, seq)
-            lower.startsWith("vless://") -> parseGenericUri(uriStr, VpnProtocol.VLESS, 443, subName, seq)
-            lower.startsWith("trojan://") -> parseGenericUri(uriStr, VpnProtocol.TROJAN, 443, subName, seq)
-            lower.startsWith("ss://") -> parseShadowsocks(uriStr, subName, seq)
+            lower.startsWith("vmess://") -> parseVmess(uriStr, subName, groupId, seq)
+            lower.startsWith("vless://") -> parseGenericUri(uriStr, VpnProtocol.VLESS, 443, subName, groupId, seq)
+            lower.startsWith("trojan://") -> parseGenericUri(uriStr, VpnProtocol.TROJAN, 443, subName, groupId, seq)
+            lower.startsWith("ss://") -> parseShadowsocks(uriStr, subName, groupId, seq)
             lower.startsWith("hysteria2://") || lower.startsWith("hy2://") ->
-                parseGenericUri(uriStr, VpnProtocol.HYSTERIA2, 443, subName, seq)
+                parseGenericUri(uriStr, VpnProtocol.HYSTERIA2, 443, subName, groupId, seq)
             lower.startsWith("awg://") || lower.startsWith("wireguard://") ->
-                parseGenericUri(uriStr, VpnProtocol.AMNEZIA_WG, 51820, subName, seq)
+                parseGenericUri(uriStr, VpnProtocol.AMNEZIA_WG, 51820, subName, groupId, seq)
             else -> null
         }
     }
 
-    private fun parseVmess(uriStr: String, subName: String, seq: Int): VpnServer? {
+    private fun parseVmess(uriStr: String, subName: String, groupId: String, seq: Int): VpnServer? {
         val b64 = uriStr.substringAfter("://").trim()
         val jsonText = decodeBase64Safe(b64) ?: return null
         return runCatching {
@@ -142,12 +252,13 @@ object SubscriptionParser {
                 host = host,
                 port = port,
                 rawUri = uriStr,
-                subscriptionName = subName
+                subscriptionName = subName,
+                groupId = groupId
             )
         }.getOrNull()
     }
 
-    private fun parseShadowsocks(uriStr: String, subName: String, seq: Int): VpnServer? {
+    private fun parseShadowsocks(uriStr: String, subName: String, groupId: String, seq: Int): VpnServer? {
         return runCatching {
             val fragment = uriStr.substringAfter("#", "")
             val nameDecoded = if (fragment.isNotEmpty()) decodeUrlComponent(fragment) else ""
@@ -167,7 +278,8 @@ object SubscriptionParser {
                 host = host,
                 port = port,
                 rawUri = uriStr,
-                subscriptionName = subName
+                subscriptionName = subName,
+                groupId = groupId
             )
         }.getOrNull()
     }
@@ -177,6 +289,7 @@ object SubscriptionParser {
         protocol: VpnProtocol,
         defaultPort: Int,
         subName: String,
+        groupId: String,
         seq: Int
     ): VpnServer? {
         return runCatching {
@@ -197,7 +310,8 @@ object SubscriptionParser {
                 host = host,
                 port = port,
                 rawUri = uriStr,
-                subscriptionName = subName
+                subscriptionName = subName,
+                groupId = groupId
             )
         }.getOrNull()
     }
@@ -243,6 +357,7 @@ object SubscriptionParser {
                     put("port", s.port)
                     put("rawUri", s.rawUri)
                     put("subscriptionName", s.subscriptionName)
+                    put("groupId", s.groupId)
                     if (s.latencyMs != null) put("latencyMs", s.latencyMs)
                     put("status", s.status.name)
                 }
@@ -262,6 +377,13 @@ object SubscriptionParser {
             val list = ArrayList<VpnServer>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
+                val subName = obj.optString("subscriptionName", "Мои конфиги").ifBlank { "Мои конфиги" }
+                val rawGroupId = obj.optString("groupId", "")
+                val resolvedGroupId = if (rawGroupId.isNotBlank()) {
+                    rawGroupId
+                } else {
+                    "legacy-${subName.lowercase().hashCode()}"
+                }
                 list.add(
                     VpnServer(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -272,7 +394,8 @@ object SubscriptionParser {
                         host = obj.optString("host", ""),
                         port = obj.optInt("port", 443),
                         rawUri = obj.optString("rawUri", ""),
-                        subscriptionName = obj.optString("subscriptionName", "Подписка"),
+                        subscriptionName = subName,
+                        groupId = resolvedGroupId,
                         latencyMs = if (obj.has("latencyMs")) obj.optInt("latencyMs") else null,
                         status = runCatching {
                             ServerStatus.valueOf(obj.optString("status", "UNTESTED"))
@@ -282,6 +405,92 @@ object SubscriptionParser {
             }
             list
         }.getOrDefault(emptyList())
+    }
+
+    fun saveGroups(context: Context, groups: List<ConfigGroup>) {
+        val arr = JSONArray()
+        for (g in groups) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", g.id)
+                    put("name", g.name)
+                    put("isSubscription", g.isSubscription)
+                    if (!g.url.isNullOrBlank()) put("url", g.url)
+                    if (!g.profileTitle.isNullOrBlank()) put("profileTitle", g.profileTitle)
+                    if (g.uploadBytes != null) put("uploadBytes", g.uploadBytes)
+                    if (g.downloadBytes != null) put("downloadBytes", g.downloadBytes)
+                    if (g.totalBytes != null) put("totalBytes", g.totalBytes)
+                    if (g.expireEpochSec != null) put("expireEpochSec", g.expireEpochSec)
+                    if (g.profileUpdateIntervalHours != null) put("profileUpdateIntervalHours", g.profileUpdateIntervalHours)
+                    if (!g.supportUrl.isNullOrBlank()) put("supportUrl", g.supportUrl)
+                    if (!g.webPageUrl.isNullOrBlank()) put("webPageUrl", g.webPageUrl)
+                    if (!g.announceText.isNullOrBlank()) put("announceText", g.announceText)
+                    put("lastUpdatedMillis", g.lastUpdatedMillis)
+                }
+            )
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GROUPS_JSON, arr.toString())
+            .apply()
+    }
+
+    fun loadGroups(context: Context): List<ConfigGroup> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_GROUPS_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<ConfigGroup>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                list.add(
+                    ConfigGroup(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        name = obj.optString("name", "Мои конфиги"),
+                        isSubscription = obj.optBoolean("isSubscription", false),
+                        url = obj.optString("url", "").takeIf { it.isNotBlank() },
+                        profileTitle = obj.optString("profileTitle", "").takeIf { it.isNotBlank() },
+                        uploadBytes = if (obj.has("uploadBytes")) obj.optLong("uploadBytes") else null,
+                        downloadBytes = if (obj.has("downloadBytes")) obj.optLong("downloadBytes") else null,
+                        totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes") else null,
+                        expireEpochSec = if (obj.has("expireEpochSec")) obj.optLong("expireEpochSec") else null,
+                        profileUpdateIntervalHours = if (obj.has("profileUpdateIntervalHours")) {
+                            obj.optInt("profileUpdateIntervalHours")
+                        } else null,
+                        supportUrl = obj.optString("supportUrl", "").takeIf { it.isNotBlank() },
+                        webPageUrl = obj.optString("webPageUrl", "").takeIf { it.isNotBlank() },
+                        announceText = obj.optString("announceText", "").takeIf { it.isNotBlank() },
+                        lastUpdatedMillis = obj.optLong("lastUpdatedMillis", System.currentTimeMillis())
+                    )
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Migrates pre-existing saved servers (from older versions without ConfigGroup metadata)
+     * into explicit ConfigGroup entries so every server cleanly belongs to a visible group header.
+     */
+    fun ensureGroupsForServers(
+        existingGroups: List<ConfigGroup>,
+        servers: List<VpnServer>
+    ): List<ConfigGroup> {
+        val result = ArrayList<ConfigGroup>(existingGroups)
+        val knownIds = result.map { it.id }.toHashSet()
+        for (s in servers) {
+            if (s.protocol == VpnProtocol.BYEDPI || s.protocol == VpnProtocol.TG_WS_PROXY) continue
+            if (knownIds.add(s.groupId)) {
+                result.add(
+                    ConfigGroup(
+                        id = s.groupId,
+                        name = s.subscriptionName.ifBlank { "Мои конфиги" },
+                        isSubscription = false
+                    )
+                )
+            }
+        }
+        return result
     }
 
     fun saveActiveServerId(context: Context, serverId: String?) {
@@ -334,7 +543,11 @@ object SubscriptionParser {
 
         return runCatching {
             val obj = JSONObject(raw)
-            val defaultArgs = "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
+            val savedByeDpiArgs = obj.optString("byeDpiCmdArgs", NEW_BYEDPI_DEFAULT_ARGS).trim()
+            val effectiveByeDpiArgs = when {
+                savedByeDpiArgs.isBlank() || savedByeDpiArgs == LEGACY_BYEDPI_DEFAULT_ARGS -> NEW_BYEDPI_DEFAULT_ARGS
+                else -> savedByeDpiArgs
+            }
             val priority = runCatching {
                 EmergencyFallbackPriority.valueOf(
                     obj.optString("emergencyFallbackPriority", EmergencyFallbackPriority.BYEDPI_FIRST.name)
@@ -353,7 +566,7 @@ object SubscriptionParser {
                 pauseDurationMinutes = obj.optInt("pauseDurationMinutes", 15).coerceIn(1, 720),
                 experimentalFeaturesEnabled = obj.optBoolean("experimentalFeaturesEnabled", false),
                 byeDpiEmergencyEnabled = obj.optBoolean("byeDpiEmergencyEnabled", false),
-                byeDpiCmdArgs = obj.optString("byeDpiCmdArgs", defaultArgs).ifBlank { defaultArgs },
+                byeDpiCmdArgs = effectiveByeDpiArgs,
                 tgWsProxyEnabled = obj.optBoolean("tgWsProxyEnabled", false),
                 tgWsCustomCfDomain = obj.optString("tgWsCustomCfDomain", "").trim(),
                 emergencyFallbackPriority = priority

@@ -347,6 +347,7 @@ class RuFlowVpnService : VpnService() {
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
+        TgWsProxyBridge.setSocketProtector(null)
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         serviceScope.cancel()
@@ -390,6 +391,7 @@ class RuFlowVpnService : VpnService() {
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
+        TgWsProxyBridge.setSocketProtector(null)
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -460,14 +462,21 @@ class RuFlowVpnService : VpnService() {
                 false
             }
             if (isTgWs) {
-                val tgWsStarted = TgWsProxyBridge.start(VpnRuntimeState.watchdogSettings.tgWsCustomCfDomain)
+                TgWsProxyBridge.setSocketProtector { sock -> protect(sock) }
+                val tgWsStarted = TgWsProxyBridge.start(
+                    customCfDomain = VpnRuntimeState.watchdogSettings.tgWsCustomCfDomain,
+                    protector = { sock -> protect(sock) }
+                )
                 if (!tgWsStarted) {
+                    TgWsProxyBridge.setSocketProtector(null)
                     stopVpnInternal(
                         "Не удалось запустить локальный TG WS Proxy (127.0.0.1:${TgWsProxyBridge.TG_WS_PORT}).",
                         isOutageCutoff = true
                     )
                     return false
                 }
+            } else {
+                TgWsProxyBridge.setSocketProtector(null)
             }
 
             val builder = Builder()
@@ -481,8 +490,11 @@ class RuFlowVpnService : VpnService() {
                 builder.setMetered(false)
             }
 
-            // Exclude our own client from VPN loop so Xray & ByeDPI outbound sockets reach the real internet
-            runCatching { builder.addDisallowedApplication(packageName) }
+            // Exclude our own client from VPN loop so Xray, ByeDPI & TG WS Proxy outbound sockets reach the real internet
+            val selfExcluded = runCatching { builder.addDisallowedApplication(packageName) }.isSuccess
+            if (!selfExcluded) {
+                DiagnosticLogger.warn(LogCategory.VPN, "addDisallowedApplication($packageName) не применился — полагаемся на VpnService.protect()")
+            }
 
             // Automatically bypass installed Russian apps + Smart Home + Android Auto + user custom apps
             var bypassedCount = 0
@@ -617,7 +629,10 @@ class RuFlowVpnService : VpnService() {
                 val ggOk: Boolean
 
                 if (active.protocol == VpnProtocol.TG_WS_PROXY) {
-                    val (wsOk, wsRtt) = TgWsProxyBridge.probeTelegramWsReady(liveSettings.tgWsCustomCfDomain)
+                    val (wsOk, wsRtt) = TgWsProxyBridge.probeTelegramWsReady(
+                        customCfDomain = liveSettings.tgWsCustomCfDomain,
+                        protector = { sock -> protect(sock) }
+                    )
                     ok = wsOk
                     nextLatency = wsRtt ?: active.latencyMs
                     tgOk = wsOk
@@ -811,7 +826,10 @@ class RuFlowVpnService : VpnService() {
                     val started = startTunnelForServer(tgWsServer, startWatchdog = false)
                     if (started) {
                         delay(1200L)
-                        val (wsOk, wsRtt) = TgWsProxyBridge.probeTelegramWsReady(settings.tgWsCustomCfDomain)
+                        val (wsOk, wsRtt) = TgWsProxyBridge.probeTelegramWsReady(
+                            customCfDomain = settings.tgWsCustomCfDomain,
+                            protector = { sock -> protect(sock) }
+                        )
                         if (wsOk) {
                             val verified = tgWsServer.copy(
                                 latencyMs = wsRtt,
@@ -890,6 +908,7 @@ class RuFlowVpnService : VpnService() {
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
+        TgWsProxyBridge.setSocketProtector(null)
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 

@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -36,10 +37,12 @@ import kotlin.math.abs
  *
  * - Runs a local SOCKS5 listener on `127.0.0.1:10901` ONLY while selected or activated by Watchdog.
  * - Zero background CPU/battery load when inactive (0 threads, 0 sockets, 0 wake locks).
+ * - Protects every outbound socket via `VpnService.protect(socket)` BEFORE `connect()` so requests
+ *   to `kws*.web.telegram.org` (149.154.167.x) NEVER loop back into TUN -> Xray -> 127.0.0.1:10901.
+ * - Resolves IPv4 first with fallback official Telegram WebSocket DC IPs if ISP DNS is poisoned.
  * - Extracts the exact Telegram DC ID from the 64-byte MTProto obfuscation2 handshake (AES-256-CTR)
  *   or destination Telegram DC IP subnet, and tunnels traffic over TLS WebSocket (`wss://kws{dc}.web.telegram.org/apiws`
- *   or optional Cloudflare fronting domain `wss://kws{dc}.{cfDomain}/apiws`).
- * - Battery-friendly structured logging under [LogCategory.TG_WS] with per-DC throttling.
+ *   on port 443 with SNI + `/apiws` + RFC 6455 Upgrade headers).
  */
 object TgWsProxyBridge {
 
@@ -47,7 +50,8 @@ object TgWsProxyBridge {
     const val TG_WS_HOST = "127.0.0.1"
     const val TG_WS_PORT = 10901
 
-    private const val CONNECT_TIMEOUT_MS = 5000
+    private const val CONNECT_TIMEOUT_MS = 4500
+    private const val PROBE_TIMEOUT_MS = 3500
     private const val SOCKET_IDLE_TIMEOUT_MS = 120_000
 
     private val lock = Any()
@@ -66,6 +70,9 @@ object TgWsProxyBridge {
     private var activeCfDomain: String = ""
 
     @Volatile
+    private var socketProtector: ((Socket) -> Boolean)? = null
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
 
     @Volatile
@@ -74,7 +81,27 @@ object TgWsProxyBridge {
     @Volatile
     private var workerPool: ThreadPoolExecutor? = null
 
+    private data class WsUpgradeAttempt(
+        val socket: SSLSocket?,
+        val wsHost: String,
+        val resolvedIp: String?,
+        val isProtected: Boolean,
+        val httpStatusLine: String? = null,
+        val errorDetail: String? = null
+    ) {
+        fun formatFailure(): String {
+            val ipPart = resolvedIp ?: "dns-fail"
+            val httpPart = httpStatusLine?.takeIf { it.isNotBlank() }?.let { ", http='$it'" } ?: ""
+            val errPart = errorDetail?.takeIf { it.isNotBlank() }?.let { ", err=$it" } ?: ""
+            return "$wsHost($ipPart, protected=$isProtected$httpPart$errPart)"
+        }
+    }
+
     fun isRunning(): Boolean = runningFlag.get()
+
+    fun setSocketProtector(protector: ((Socket) -> Boolean)?) {
+        socketProtector = protector
+    }
 
     fun buildTgWsServer(customCfDomain: String = "", existing: VpnServer? = null): VpnServer {
         val cleanCf = sanitizeCfDomain(customCfDomain)
@@ -87,6 +114,7 @@ object TgWsProxyBridge {
             port = TG_WS_PORT,
             rawUri = "tgws://$TG_WS_HOST:$TG_WS_PORT?cf=$encodedCf",
             subscriptionName = "tg-ws-proxy-rs · MTProto WebSocket без VPN-сервера",
+            groupId = "builtin-emergency",
             latencyMs = existing?.latencyMs,
             status = existing?.status ?: ServerStatus.UNTESTED,
             telegramOk = existing?.telegramOk,
@@ -97,9 +125,15 @@ object TgWsProxyBridge {
     fun buildTelegramSocksDeepLink(): String =
         "tg://socks?server=$TG_WS_HOST&port=$TG_WS_PORT"
 
-    fun start(customCfDomain: String = ""): Boolean {
+    fun start(
+        customCfDomain: String = "",
+        protector: ((Socket) -> Boolean)? = socketProtector
+    ): Boolean {
         synchronized(lock) {
             stopLocked(logIfIdle = false)
+            if (protector != null) {
+                socketProtector = protector
+            }
             val cleanCf = sanitizeCfDomain(customCfDomain)
             activeCfDomain = cleanCf
 
@@ -116,7 +150,7 @@ object TgWsProxyBridge {
             } catch (err: Throwable) {
                 DiagnosticLogger.error(
                     LogCategory.TG_WS,
-                    "Не удалось открыть локальный порт TG WS Proxy $TG_WS_HOST:$TG_WS_PORT: ${err.message}",
+                    "Не удалось открыть локальный порт TG WS Proxy $TG_WS_HOST:$TG_WS_PORT: ${err.javaClass.simpleName}: ${err.message}",
                     err
                 )
                 return false
@@ -142,9 +176,10 @@ object TgWsProxyBridge {
             } else {
                 "wss://kws{1..5}.web.telegram.org/apiws"
             }
+            val protectState = if (socketProtector != null) "protect()=ВКЛ" else "protect()=НЕТ"
             DiagnosticLogger.info(
                 LogCategory.TG_WS,
-                "Старт TG WS Proxy (tg-ws-proxy-rs bridge) на $TG_WS_HOST:$TG_WS_PORT · $modeLabel"
+                "Старт TG WS Proxy (tg-ws-proxy-rs bridge) на $TG_WS_HOST:$TG_WS_PORT · $modeLabel · $protectState"
             )
 
             val thread = Thread({
@@ -204,15 +239,26 @@ object TgWsProxyBridge {
 
     /**
      * Real lightweight TLS WebSocket upgrade check to Telegram DC2 (`kws2.web.telegram.org/apiws`
-     * or custom Cloudflare domain). Used by Watchdog & emergency failover to confirm Telegram
-     * WebSocket bypass is actually reachable.
+     * or custom Cloudflare domain), ALWAYS protecting outbound sockets via `VpnService.protect()`
+     * before `connect()` so probes never loop back through the VPN TUN.
      */
-    fun probeTelegramWsReady(customCfDomain: String = activeCfDomain): Pair<Boolean, Int?> {
+    fun probeTelegramWsReady(
+        customCfDomain: String = activeCfDomain,
+        protector: ((Socket) -> Boolean)? = socketProtector
+    ): Pair<Boolean, Int?> {
         val cleanCf = sanitizeCfDomain(customCfDomain)
         val candidates = buildCandidateWsHosts(dcId = 2, isMedia = false, customCfDomain = cleanCf)
+        val failureDetails = ArrayList<String>(candidates.size)
+
         for (wsHost in candidates) {
             val t0 = System.currentTimeMillis()
-            val socket = openWebSocketUpgrade(wsHost, timeoutMs = 3500)
+            val attempt = openWebSocketUpgrade(
+                wsHost = wsHost,
+                dcId = 2,
+                timeoutMs = PROBE_TIMEOUT_MS,
+                protector = protector
+            )
+            val socket = attempt.socket
             if (socket != null) {
                 val rtt = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
                 runCatching {
@@ -223,14 +269,16 @@ object TgWsProxyBridge {
                     LogCategory.TG_WS,
                     "probe-ok",
                     60_000L,
-                    "Проверка TG WS Proxy пройдена: wss://$wsHost/apiws · $rtt мс"
+                    "Проверка TG WS Proxy пройдена: wss://$wsHost/apiws (${attempt.resolvedIp}, protected=${attempt.isProtected}) · $rtt мс"
                 )
                 return true to rtt
+            } else {
+                failureDetails.add(attempt.formatFailure())
             }
         }
         DiagnosticLogger.warn(
             LogCategory.TG_WS,
-            "Проверка TG WS Proxy не прошла: ни один из ${candidates.joinToString(", ")} не ответил на WS Upgrade"
+            "Проверка TG WS Proxy не прошла: ${failureDetails.joinToString(" | ")}"
         )
         return false to null
     }
@@ -337,12 +385,25 @@ object TgWsProxyBridge {
                 val candidates = buildCandidateWsHosts(resolvedDc, isMedia, customCfDomain)
                 var wsSocket: SSLSocket? = null
                 var connectedHost: String? = null
+                var connectedIp: String? = null
+                var connectedProtected = false
+                val failureDetails = ArrayList<String>(candidates.size)
+
                 for (wsHost in candidates) {
-                    val opened = openWebSocketUpgrade(wsHost, timeoutMs = CONNECT_TIMEOUT_MS)
-                    if (opened != null) {
-                        wsSocket = opened
+                    val attempt = openWebSocketUpgrade(
+                        wsHost = wsHost,
+                        dcId = resolvedDc,
+                        timeoutMs = CONNECT_TIMEOUT_MS,
+                        protector = socketProtector
+                    )
+                    if (attempt.socket != null) {
+                        wsSocket = attempt.socket
                         connectedHost = wsHost
+                        connectedIp = attempt.resolvedIp
+                        connectedProtected = attempt.isProtected
                         break
+                    } else {
+                        failureDetails.add(attempt.formatFailure())
                     }
                 }
 
@@ -352,7 +413,7 @@ object TgWsProxyBridge {
                         LogCategory.TG_WS,
                         "ws-dc-$resolvedDc",
                         60_000L,
-                        "MTProto DC$resolvedDc${if (isMedia) " (media)" else ""} -> wss://$connectedHost/apiws (всего WS: ${wsUpgradedCount.get()})"
+                        "MTProto DC$resolvedDc${if (isMedia) " (media)" else ""} -> wss://$connectedHost/apiws ($connectedIp, protected=$connectedProtected, всего WS: ${wsUpgradedCount.get()})"
                     )
                     bridgeClientAndWebSocket(client, cin, cout, wsSocket, initialPayload)
                     return
@@ -361,8 +422,8 @@ object TgWsProxyBridge {
                     DiagnosticLogger.warnThrottled(
                         LogCategory.TG_WS,
                         "ws-fail-dc-$resolvedDc",
-                        30_000L,
-                        "WS Upgrade не удался для DC$resolvedDc ($targetHost:$targetPort), пробую прямой TCP fallback"
+                        20_000L,
+                        "WS Upgrade не удался для DC$resolvedDc ($targetHost:$targetPort): ${failureDetails.joinToString(" | ")} — пробую прямой TCP fallback"
                     )
                 }
             }
@@ -475,6 +536,8 @@ object TgWsProxyBridge {
     ) {
         val remote = Socket()
         try {
+            // CRITICAL: Always protect outbound fallback socket BEFORE connect() to prevent TUN routing loop!
+            socketProtector?.invoke(remote)
             remote.tcpNoDelay = true
             remote.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
             remote.soTimeout = SOCKET_IDLE_TIMEOUT_MS
@@ -523,71 +586,159 @@ object TgWsProxyBridge {
         }
     }
 
-    private fun openWebSocketUpgrade(wsHost: String, timeoutMs: Int): SSLSocket? {
-        var sslSocket: SSLSocket? = null
-        return try {
-            val raw = Socket()
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress(wsHost, 443), timeoutMs)
-            raw.soTimeout = timeoutMs
-
-            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val tls = factory.createSocket(raw, wsHost, 443, true) as SSLSocket
-            sslSocket = tls
-            val params = tls.sslParameters
-            params.serverNames = listOf(SNIHostName(wsHost))
-            tls.sslParameters = params
-            tls.startHandshake()
-
-            val keyBytes = ByteArray(16)
-            random.nextBytes(keyBytes)
-            val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-
-            val req = buildString {
-                append("GET /apiws HTTP/1.1\r\n")
-                append("Host: ").append(wsHost).append("\r\n")
-                append("Upgrade: websocket\r\n")
-                append("Connection: Upgrade\r\n")
-                append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
-                append("Sec-WebSocket-Version: 13\r\n")
-                append("Sec-WebSocket-Protocol: binary\r\n")
-                append("Origin: https://web.telegram.org\r\n")
-                append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n")
-                append("\r\n")
+    /**
+     * Resolves IPv4 candidates first (skipping loopback/bogon DNS poisoning) and appends known
+     * official Telegram WebSocket DC IPv4 fallbacks for `*.web.telegram.org` if DNS fails.
+     */
+    private fun resolveCandidateIps(wsHost: String, dcId: Int): List<InetAddress> {
+        val resolved = LinkedHashMap<String, InetAddress>()
+        runCatching {
+            val all = InetAddress.getAllByName(wsHost)
+            val v4 = all.filterIsInstance<Inet4Address>()
+            val others = all.filterNot { it is Inet4Address }
+            for (addr in v4 + others) {
+                if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isLinkLocalAddress) continue
+                val ip = addr.hostAddress ?: continue
+                resolved.putIfAbsent(ip, addr)
             }
-
-            val out = tls.outputStream
-            out.write(req.toByteArray(Charsets.US_ASCII))
-            out.flush()
-
-            val input = tls.inputStream
-            val headerBuf = ByteArrayOutputStream()
-            var prev3 = 0
-            var prev2 = 0
-            var prev1 = 0
-            while (headerBuf.size() < 8192) {
-                val b = input.read()
-                if (b < 0) break
-                headerBuf.write(b)
-                if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
-                    break
-                }
-                prev3 = prev2
-                prev2 = prev1
-                prev1 = b
-            }
-
-            val statusLine = headerBuf.toString("US-ASCII").lineSequence().firstOrNull().orEmpty()
-            if (statusLine.contains("101")) {
-                tls
-            } else {
-                runCatching { tls.close() }
-                null
-            }
-        } catch (_: Throwable) {
-            runCatching { sslSocket?.close() }
-            null
         }
+        if (wsHost.endsWith(".web.telegram.org")) {
+            val fallbackIps = when (dcId) {
+                1 -> listOf("149.154.175.50", "149.154.167.220")
+                2 -> listOf("149.154.167.220", "149.154.167.99")
+                3 -> listOf("149.154.175.100", "149.154.167.220")
+                4 -> listOf("149.154.167.220", "149.154.167.91")
+                5 -> listOf("91.108.56.100", "149.154.167.220")
+                else -> listOf("149.154.167.220")
+            }
+            for (ip in fallbackIps) {
+                if (!resolved.containsKey(ip)) {
+                    runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { addr ->
+                        resolved[ip] = addr
+                    }
+                }
+            }
+        }
+        return resolved.values.take(2)
+    }
+
+    private fun openWebSocketUpgrade(
+        wsHost: String,
+        dcId: Int,
+        timeoutMs: Int,
+        protector: ((Socket) -> Boolean)?
+    ): WsUpgradeAttempt {
+        val candidateIps = resolveCandidateIps(wsHost, dcId)
+        if (candidateIps.isEmpty()) {
+            return WsUpgradeAttempt(
+                socket = null,
+                wsHost = wsHost,
+                resolvedIp = null,
+                isProtected = false,
+                errorDetail = "UnknownHostException: DNS не вернул валидный IP для $wsHost"
+            )
+        }
+
+        var lastFailure: WsUpgradeAttempt? = null
+        for (ipAddr in candidateIps) {
+            val ipStr = ipAddr.hostAddress ?: wsHost
+            var raw: Socket? = null
+            var sslSocket: SSLSocket? = null
+            var isProtected = false
+            try {
+                raw = Socket()
+                // CRITICAL: Protect outbound socket via VpnService.protect() BEFORE connect()!
+                // Without this, traffic to 149.154.167.x loops back into TUN -> Xray -> 127.0.0.1:10901!
+                isProtected = protector?.invoke(raw) ?: false
+                raw.tcpNoDelay = true
+                raw.connect(InetSocketAddress(ipAddr, 443), timeoutMs)
+                raw.soTimeout = timeoutMs
+
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val tls = factory.createSocket(raw, wsHost, 443, true) as SSLSocket
+                sslSocket = tls
+                tls.soTimeout = timeoutMs
+                val params = tls.sslParameters
+                params.serverNames = listOf(SNIHostName(wsHost))
+                tls.sslParameters = params
+                tls.startHandshake()
+
+                val keyBytes = ByteArray(16)
+                random.nextBytes(keyBytes)
+                val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+
+                val req = buildString {
+                    append("GET /apiws HTTP/1.1\r\n")
+                    append("Host: ").append(wsHost).append("\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
+                    append("Sec-WebSocket-Version: 13\r\n")
+                    append("Sec-WebSocket-Protocol: binary\r\n")
+                    append("Origin: https://web.telegram.org\r\n")
+                    append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n")
+                    append("\r\n")
+                }
+
+                val out = tls.outputStream
+                out.write(req.toByteArray(Charsets.US_ASCII))
+                out.flush()
+
+                val input = tls.inputStream
+                val headerBuf = ByteArrayOutputStream()
+                var prev3 = 0
+                var prev2 = 0
+                var prev1 = 0
+                while (headerBuf.size() < 8192) {
+                    val b = input.read()
+                    if (b < 0) break
+                    headerBuf.write(b)
+                    if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                        break
+                    }
+                    prev3 = prev2
+                    prev2 = prev1
+                    prev1 = b
+                }
+
+                val statusLine = headerBuf.toString("US-ASCII").lineSequence().firstOrNull().orEmpty().trim()
+                if (statusLine.contains(" 101")) {
+                    return WsUpgradeAttempt(
+                        socket = tls,
+                        wsHost = wsHost,
+                        resolvedIp = ipStr,
+                        isProtected = isProtected,
+                        httpStatusLine = statusLine
+                    )
+                } else {
+                    runCatching { tls.close() }
+                    lastFailure = WsUpgradeAttempt(
+                        socket = null,
+                        wsHost = wsHost,
+                        resolvedIp = ipStr,
+                        isProtected = isProtected,
+                        httpStatusLine = statusLine.ifBlank { "EOF/пустой ответ" }
+                    )
+                }
+            } catch (err: Throwable) {
+                runCatching { sslSocket?.close() }
+                runCatching { raw?.close() }
+                lastFailure = WsUpgradeAttempt(
+                    socket = null,
+                    wsHost = wsHost,
+                    resolvedIp = ipStr,
+                    isProtected = isProtected,
+                    errorDetail = "${err.javaClass.simpleName}: ${err.message ?: "no message"}"
+                )
+            }
+        }
+        return lastFailure ?: WsUpgradeAttempt(
+            socket = null,
+            wsHost = wsHost,
+            resolvedIp = null,
+            isProtected = false,
+            errorDetail = "Не удалось установить TLS/WS соединение"
+        )
     }
 
     private data class WsFrame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
