@@ -17,7 +17,12 @@ android {
         versionCode = (project.findProperty("ruflowVersionCode") as String?)?.toIntOrNull() ?: 161
         versionName = (project.findProperty("ruflowVersionName") as String?)
             ?.takeIf { it.isNotBlank() }
-            ?: "2.1.0-android16-amoled"
+            ?: "2.1.0"
+
+        val githubRepo = ((project.findProperty("ruflowGithubRepo") as String?) ?: "")
+            .trim()
+            .replace("\"", "")
+        buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -53,8 +58,8 @@ android {
             )
         }
         debug {
-            applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            // Keep identical package name & clean version name without "-debug" suffix
+            isDebuggable = true
         }
     }
 

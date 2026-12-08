@@ -21,8 +21,9 @@ import ru.ruflow.v2raytun.model.LogSeverity
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 
@@ -41,7 +42,10 @@ object DiagnosticLogger {
     private const val TAG = "RuFlowDiag"
     private const val MAX_MEMORY_RECORDS = 300
     private const val MAX_FILE_BYTES = 512 * 1024L
-    private const val FLUSH_DELAY_MS = 3000L
+    private const val FLUSH_DELAY_MS = 15_000L
+
+    private val timestampFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
 
     private val lock = Any()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -345,5 +349,5 @@ object DiagnosticLogger {
     }
 
     private fun formatTimestamp(): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+        timestampFormatter.format(Instant.now().atZone(ZoneId.systemDefault()))
 }

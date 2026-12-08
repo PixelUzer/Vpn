@@ -4,10 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
@@ -19,12 +22,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import ru.ruflow.v2raytun.MainActivity
 import ru.ruflow.v2raytun.core.DiagnosticLogger
 import ru.ruflow.v2raytun.core.RuBypassEngine
@@ -134,6 +139,41 @@ object VpnRuntimeState {
     }
 
     /**
+     * Ultra-lightweight (<0.5ms) reconciliation for Quick Settings Tiles while the QS shade is open.
+     * Avoids re-parsing WatchdogSettings JSON on every tick while keeping 100% OS `TRANSPORT_VPN` sync.
+     */
+    fun reconcileTileStateFast(context: Context) {
+        val (persistedStateName, persistedPauseUntil) = SubscriptionParser.loadPersistedConnectionState(context)
+        val systemVpnActive = hasActiveSystemVpnTransport(context)
+        val currentState = _connectionState.value
+        val now = System.currentTimeMillis()
+
+        if (persistedStateName == ConnectionState.PAUSED.name && persistedPauseUntil != null && persistedPauseUntil > now) {
+            if (_pauseResumeAtMillis.value != persistedPauseUntil) {
+                _pauseResumeAtMillis.value = persistedPauseUntil
+            }
+            if (currentState != ConnectionState.PAUSED) {
+                _connectionState.value = ConnectionState.PAUSED
+            }
+        } else if (systemVpnActive) {
+            if (currentState == ConnectionState.DISCONNECTED ||
+                currentState == ConnectionState.FAILED_CUTOFF ||
+                currentState == ConnectionState.PAUSED
+            ) {
+                _connectionState.value = ConnectionState.CONNECTED
+                _pauseResumeAtMillis.value = null
+            }
+        } else if (!tunnelEstablishedInProcess &&
+            (currentState == ConnectionState.CONNECTED ||
+                (persistedStateName == ConnectionState.CONNECTED.name && currentState == ConnectionState.DISCONNECTED))
+        ) {
+            if (currentState == ConnectionState.CONNECTED) {
+                _connectionState.value = ConnectionState.DISCONNECTED
+            }
+        }
+    }
+
+    /**
      * Fast (<2ms), Main-Thread-safe hydration for Quick Settings Tiles.
      * Reconciles in-memory `connectionState` with persisted state AND real Android `TRANSPORT_VPN`
      * so Quick Settings Tiles are 100% synchronized with actual VPN operation at all times!
@@ -161,34 +201,7 @@ object VpnRuntimeState {
             }
         }
 
-        // Reconcile connectionState with persisted state & actual OS VPN tunnel transport
-        val (persistedStateName, persistedPauseUntil) = SubscriptionParser.loadPersistedConnectionState(context)
-        val systemVpnActive = hasActiveSystemVpnTransport(context)
-        val currentState = _connectionState.value
-        val now = System.currentTimeMillis()
-
-        if (persistedStateName == ConnectionState.PAUSED.name && persistedPauseUntil != null && persistedPauseUntil > now) {
-            _pauseResumeAtMillis.value = persistedPauseUntil
-            if (currentState != ConnectionState.PAUSED) {
-                _connectionState.value = ConnectionState.PAUSED
-            }
-        } else if (systemVpnActive) {
-            if (currentState == ConnectionState.DISCONNECTED ||
-                currentState == ConnectionState.FAILED_CUTOFF ||
-                currentState == ConnectionState.PAUSED
-            ) {
-                _connectionState.value = ConnectionState.CONNECTED
-                _pauseResumeAtMillis.value = null
-            }
-        } else if (!tunnelEstablishedInProcess &&
-            (currentState == ConnectionState.CONNECTED ||
-                (persistedStateName == ConnectionState.CONNECTED.name && currentState == ConnectionState.DISCONNECTED))
-        ) {
-            // If neither our process nor Android ConnectivityManager has an active VPN TUN, mark DISCONNECTED
-            if (currentState == ConnectionState.CONNECTED) {
-                _connectionState.value = ConnectionState.DISCONNECTED
-            }
-        }
+        reconcileTileStateFast(context)
     }
 
     /**
@@ -310,17 +323,86 @@ class RuFlowVpnService : VpnService() {
     private var lastBypassedCount: Int = 0
     private val failedIdsInSession = LinkedHashSet<String>()
 
+    // Event-driven wake signal for Watchdog (zero polling in offline/Doze/screen-off standby!)
+    private val watchdogWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private var powerReceiverRegistered = false
+    private var networkCallbackRegistered = false
+
+    private val powerStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    // User woke device: wake Watchdog immediately so any stale server fails over right away
+                    watchdogWakeChannel.trySend(Unit)
+                }
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    if (!isDeviceInDozeMode()) {
+                        watchdogWakeChannel.trySend(Unit)
+                    }
+                }
+            }
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            watchdogWakeChannel.trySend(Unit)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         DiagnosticLogger.init(this)
         ensureNotificationChannels()
         VpnRuntimeState.hydrateFromStorage(this)
+        registerPowerAndNetworkCallbacks()
         DiagnosticLogger.info(LogCategory.VPN, "RuFlowVpnService.onCreate() завершён")
     }
 
+    private fun registerPowerAndNetworkCallbacks() {
+        if (!powerReceiverRegistered) {
+            runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(powerStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(powerStateReceiver, filter)
+                }
+                powerReceiverRegistered = true
+            }
+        }
+        if (!networkCallbackRegistered) {
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            }
+        }
+    }
+
+    private fun unregisterPowerAndNetworkCallbacks() {
+        if (powerReceiverRegistered) {
+            runCatching { unregisterReceiver(powerStateReceiver) }
+            powerReceiverRegistered = false
+        }
+        if (networkCallbackRegistered) {
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(networkCallback)
+            }
+            networkCallbackRegistered = false
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Hydrate persisted servers/settings/bypass rules in case Android started VpnService directly on reboot
-        VpnRuntimeState.hydrateFromStorage(this)
+        // Hydrate only when needed (avoid redundant PackageManager scans on reconnect)
+        if (VpnRuntimeState.serverPool.isEmpty() || VpnRuntimeState.bypassedPackages.isEmpty()) {
+            VpnRuntimeState.hydrateFromStorage(this)
+        }
 
         val isSystemAutoStart = intent == null || intent.action == SERVICE_INTERFACE
         val action = if (isSystemAutoStart) ACTION_START else (intent?.action ?: ACTION_START)
@@ -416,9 +498,11 @@ class RuFlowVpnService : VpnService() {
 
     override fun onDestroy() {
         DiagnosticLogger.info(LogCategory.VPN, "RuFlowVpnService.onDestroy()")
+        unregisterPowerAndNetworkCallbacks()
         bootStartJob?.cancel()
         cancelPauseTimer()
         watchdogJob?.cancel()
+        watchdogWakeChannel.close()
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
@@ -478,7 +562,6 @@ class RuFlowVpnService : VpnService() {
 
         VpnRuntimeState.setPauseResumeAtMillis(resumeAtMillis, this)
         VpnRuntimeState.setConnectionState(ConnectionState.PAUSED, this)
-        QuickSettingsTileUpdater.requestUpdateAll(this)
         VpnRuntimeState.addLog(
             "info",
             "VPN отключён на $pauseMinutes мин. Автоматическое включение в $resumeTimeStr."
@@ -516,7 +599,6 @@ class RuFlowVpnService : VpnService() {
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING, this)
             VpnRuntimeState.setActiveServer(server)
             SubscriptionParser.saveActiveServerId(this, server.id)
-            QuickSettingsTileUpdater.requestUpdateAll(this)
 
             startForegroundCompat(
                 buildStatusNotification(
@@ -624,7 +706,6 @@ class RuFlowVpnService : VpnService() {
             }
 
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED, this)
-            QuickSettingsTileUpdater.requestUpdateAll(this)
             val modeDetails = when {
                 isByeDpi -> if (nativeByeDpiReady) {
                     "ByeDPI (ciadpi 127.0.0.1:${ByeDpiCoreBridge.BYEDPI_PORT})"
@@ -673,6 +754,26 @@ class RuFlowVpnService : VpnService() {
         return runCatching { pm.isInteractive }.getOrDefault(true)
     }
 
+    private fun isDeviceInDozeMode(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return runCatching { pm.isDeviceIdleMode }.getOrDefault(false)
+    }
+
+    private fun isBatterySaverActive(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return runCatching { pm.isPowerSaveMode }.getOrDefault(false)
+    }
+
+    private suspend fun sleepOrWakeWatchdog(durationMs: Long) {
+        // Drain any stale wake signal before sleeping, then wait passively for timeout or screen/network wake
+        while (watchdogWakeChannel.tryReceive().isSuccess) {
+            // discard stale buffered signal
+        }
+        withTimeoutOrNull(durationMs) {
+            watchdogWakeChannel.receive()
+        }
+    }
+
     private fun startWatchdogLoop(server: VpnServer) {
         watchdogJob?.cancel()
         val settings = VpnRuntimeState.watchdogSettings
@@ -690,16 +791,25 @@ class RuFlowVpnService : VpnService() {
                 val active = VpnRuntimeState.activeServer.value ?: break
                 val screenOn = isDeviceScreenInteractive()
 
-                // Do NOT falsely fail/disconnect when the phone itself temporarily has no cellular/Wi-Fi
+                // Deep battery optimization #1: Respect Android Doze mode!
+                // While the phone is in deep Doze (screen off & stationary), pause active network probes
+                // so the cellular radio stays completely asleep; wakes immediately on ACTION_SCREEN_ON.
+                if (!screenOn && isDeviceInDozeMode()) {
+                    sleepOrWakeWatchdog(600_000L)
+                    continue
+                }
+
+                // Deep battery optimization #2: Passive offline wait via ConnectivityManager.NetworkCallback
+                // instead of waking CPU every 15s when the phone has no Wi-Fi/cellular signal.
                 if (!ServerPinger.hasActiveInternet(this@RuFlowVpnService)) {
                     if (!loggedOfflineWait) {
                         DiagnosticLogger.info(
                             LogCategory.WATCHDOG,
-                            "Сеть на устройстве временно недоступна — Watchdog ждёт восстановления интернета."
+                            "Сеть на устройстве временно недоступна — Watchdog перешёл в пассивное ожидание."
                         )
                         loggedOfflineWait = true
                     }
-                    delay(if (screenOn) 15_000L else 60_000L)
+                    sleepOrWakeWatchdog(if (screenOn) 60_000L else 300_000L)
                     continue
                 }
                 loggedOfflineWait = false
@@ -771,15 +881,19 @@ class RuFlowVpnService : VpnService() {
                     }
                 }
 
-                // Battery optimization: when screen is OFF (standby), slow down Watchdog 4x (120-240s)
-                // so the cellular radio enters RRC_IDLE deep sleep instead of waking every 15-30s!
+                // Deep battery optimization #3: Event-driven adaptive cadence!
+                // - Screen ON (normal): configured interval (e.g. 30s) or 60s in Battery Saver
+                // - Screen OFF (standby): 5 min (300s), or 8 min (480s) in Battery Saver — AND wakes
+                //   instantly when user turns screen ON (`ACTION_SCREEN_ON`) so UX stays snappy!
                 val baseIntervalSec = liveSettings.intervalSec.coerceAtLeast(15)
-                val effectiveIntervalSec = if (screenOn) {
-                    baseIntervalSec
-                } else {
-                    (baseIntervalSec * 4).coerceIn(120, 240)
+                val powerSave = isBatterySaverActive()
+                val effectiveIntervalSec = when {
+                    screenOn && powerSave -> (baseIntervalSec * 2).coerceAtLeast(60)
+                    screenOn -> baseIntervalSec
+                    powerSave -> 480
+                    else -> (baseIntervalSec * 10).coerceIn(300, 480)
                 }
-                delay(effectiveIntervalSec * 1000L)
+                sleepOrWakeWatchdog(effectiveIntervalSec * 1000L)
             }
         }
     }
@@ -1003,7 +1117,6 @@ class RuFlowVpnService : VpnService() {
             VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
             VpnRuntimeState.addLog("info", message)
         }
-        QuickSettingsTileUpdater.requestUpdateAll(this)
 
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

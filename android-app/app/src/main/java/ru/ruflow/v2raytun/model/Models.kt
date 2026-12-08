@@ -58,7 +58,8 @@ enum class LogCategory(val label: String) {
     PING("Пинг"),
     BYPASS("Обход РФ"),
     BYEDPI("ByeDPI"),
-    TG_WS("TG WS")
+    TG_WS("TG WS"),
+    UPDATE("Обновления")
 }
 
 @Immutable
@@ -182,4 +183,27 @@ data class WatchdogLogEntry(
     val timestamp: String,
     val level: String, // "info" | "success" | "warning" | "error"
     val message: String
+)
+
+@Immutable
+data class AppUpdateState(
+    val githubRepo: String = "",
+    val currentVersionName: String = "",
+    val currentVersionCode: Int = 0,
+    val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Int = 0,
+    val updateAvailable: Boolean = false,
+    val bannerDismissed: Boolean = false,
+    val latestTag: String? = null,
+    val releaseTitle: String? = null,
+    val releaseNotes: String? = null,
+    val releasePageUrl: String? = null,
+    val apkDownloadUrl: String? = null,
+    val apkFileName: String? = null,
+    val apkSizeBytes: Long? = null,
+    val downloadedApkPath: String? = null,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val lastCheckedAtMillis: Long? = null
 )

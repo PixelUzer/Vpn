@@ -208,10 +208,10 @@ export const ExportView: React.FC<ExportViewProps> = ({
           </div>
           <div className="space-y-1">
             <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 amoled:text-zinc-100">
-              3. Скачайте APK и тестируйте с логами
+              3. Скачайте Release APK из Artifacts
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 amoled:text-zinc-400 leading-relaxed">
-              Заберите <span className="font-mono">ekstremistov-net-android16.apk</span> из <strong>Releases</strong>. Вкладка <strong>«Логи»</strong> внутри приложения копирует полный отчёт об ошибках в 1 клик.
+              Заберите <span className="font-mono">ekstremistov-net-android16.apk</span> из <strong>Actions → Artifacts</strong> (автопубликация релизов отключена). Если выложите APK в <strong>Releases</strong> вручную, кнопка <strong>«Проверить обновления»</strong> в Настройках скачает и установит его сама.
             </p>
           </div>
         </div>

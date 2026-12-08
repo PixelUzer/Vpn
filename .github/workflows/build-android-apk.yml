@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-apk:
@@ -173,7 +173,11 @@ jobs:
           fi
           keytool -list -keystore "$KEYSTORE_PATH" -storetype PKCS12 -storepass "$STORE_PASS" | head -n 10
           VERSION_CODE=$((160 + ${{ github.run_number }}))
-          VERSION_NAME="2.1.${{ github.run_number }}-android16-amoled"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VERSION_NAME="2.1.${{ github.run_number }}"
+          fi
           echo "store_file=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
           echo "store_password=$STORE_PASS" >> "$GITHUB_OUTPUT"
           echo "key_alias=$ALIAS" >> "$GITHUB_OUTPUT"
@@ -181,51 +185,28 @@ jobs:
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Build Signed Release & Debug APKs (Android 16 / API 36)
+      - name: Build Signed Release APK (Android 16 / API 36)
         working-directory: android-app
         run: |
-          gradle assembleRelease assembleDebug --stacktrace \
+          gradle assembleRelease --stacktrace \
             -PruflowVersionCode="${{ steps.keystore.outputs.version_code }}" \
             -PruflowVersionName="${{ steps.keystore.outputs.version_name }}" \
+            -PruflowGithubRepo="${{ github.repository }}" \
             -PruflowStoreFile="${{ steps.keystore.outputs.store_file }}" \
             -PruflowStorePassword="${{ steps.keystore.outputs.store_password }}" \
             -PruflowKeyAlias="${{ steps.keystore.outputs.key_alias }}" \
             -PruflowKeyPassword="${{ steps.keystore.outputs.key_password }}"
 
-      - name: Prepare APK artifacts
+      - name: Prepare Release APK artifact
         run: |
           mkdir -p dist-apk
           cp android-app/app/build/outputs/apk/release/app-release.apk dist-apk/ekstremistov-net-android16.apk
-          cp android-app/app/build/outputs/apk/debug/app-debug.apk dist-apk/ekstremistov-net-android16-debug.apk
           ls -lh dist-apk/
 
-      - name: Upload APK to GitHub Actions Artifacts
+      - name: Upload Release APK to GitHub Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ekstremistov-net-android16-apk
-          path: dist-apk/*.apk
+          path: dist-apk/ekstremistov-net-android16.apk
           retention-days: 30
 
-      - name: Publish APK to GitHub Releases
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'android16-latest' }}
-          name: Экстремистов.net (Android 16 · Material 3 AMOLED)
-          body: |
-            Автоматическая сборка нативного Android-клиента **Экстремистов.net** на открытом ядре **`2dust/AndroidLibXrayLite` (`libv2ray.aar`)** под **Android 16 (API 36, 16 KB alignment)** в стиле **v2rayNG + Material 3 + True Dark AMOLED**.
-
-            ### Что внутри APK:
-            - Постоянный ключ подписи и автоинкремент `versionCode` — все следующие обновления ставятся поверх без удаления приложения и с сохранением подписок и настроек
-            - Две отдельные плитки быстрых настроек (Quick Settings Tiles): **Экстремистов.net** (полное вкл/выкл VPN) и **Пауза VPN** (пауза на выбранное в настройках время)
-            - Нативная поддержка протокола **Hysteria2** (`hysteria2://` / `hy2://`), VLESS, VMess, Trojan, Shadowsocks через Xray-core v26 + встроенные `geoip.dat` и `geosite.dat`
-            - Настройка приоритета автопереключения (серверы РФ/Москва в самый конец очереди при сбое без изменения основного списка) и выбор времени паузы VPN из уведомления
-            - Корректный автозапуск Always-On VPN после перезагрузки телефона
-            - Автообход установленных российских приложений, **Android Auto**, приложений умного дома (Tuya, Camelion, Google Home, SmartThings) и российских сайтов (`.ru`, `.рф`, `.su`, `.moscow`, `geosite:category-ru`, `geoip:ru`)
-            - **Экспериментальные экстренные режимы без VPN-конфигов** (Настройки → «Экспериментальные функции»): **ByeDPI / ByeByeDPI** и **TG WS Proxy** (`valnesfjord/tg-ws-proxy-rs`) с выбором приоритета автозапуска при сбое всех серверов и выделенным логированием
-            - Оптимизация энергопотребления в фоне: адаптивный интервал Watchdog при выключенном экране (2–4 мин), асинхронная пакетная запись логов и 0% нагрузки от неактивных экстренных модулей
-          files: |
-            dist-apk/ekstremistov-net-android16.apk
-            dist-apk/ekstremistov-net-android16-debug.apk
-          make_latest: true

@@ -89,14 +89,22 @@ object ServerPinger {
 
     /**
      * Real Watchdog health check through the running Xray core (`measureDelay`).
-     * Probes Google and Telegram directly through the active VPN tunnel.
+     * Probes Google and Telegram IN PARALLEL through the active VPN tunnel to cut cellular
+     * radio active time (`RRC_CONNECTED` tail energy) in half on every Watchdog cycle.
      */
     suspend fun probeActiveTunnelTelegramAndGoogle(
         checkTelegram: Boolean,
         checkGoogle: Boolean
-    ): WatchdogProbeResult = withContext(Dispatchers.IO) {
-        val ggDelay = if (checkGoogle) XrayCoreBridge.measureRealDelay(REAL_TEST_URL) else 1L
-        val tgDelay = if (checkTelegram) XrayCoreBridge.measureRealDelay(TELEGRAM_TEST_URL) else 1L
+    ): WatchdogProbeResult = coroutineScope {
+        val ggDeferred = if (checkGoogle) {
+            async(Dispatchers.IO) { XrayCoreBridge.measureRealDelay(REAL_TEST_URL) }
+        } else null
+        val tgDeferred = if (checkTelegram) {
+            async(Dispatchers.IO) { XrayCoreBridge.measureRealDelay(TELEGRAM_TEST_URL) }
+        } else null
+
+        val ggDelay = ggDeferred?.await() ?: 1L
+        val tgDelay = tgDeferred?.await() ?: 1L
 
         val ggOk = !checkGoogle || (ggDelay != null && ggDelay > 0)
         val tgOk = !checkTelegram || (tgDelay != null && tgDelay > 0)

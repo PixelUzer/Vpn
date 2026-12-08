@@ -91,6 +91,37 @@ object XrayConfigBuilder {
                 put("tag", "dns-in")
                 put("servers", dnsServers)
                 put("queryStrategy", "UseIPv4")
+                put("disableFallbackIfMatch", true)
+            }
+        )
+
+        // Low-power Xray policy: trim idle NAT/TCP connections (120s vs 300s default), cap per-connection
+        // buffer size to 4 KB, and disable unused stats counters to minimize background Go GC & wakeups.
+        root.put(
+            "policy",
+            JSONObject().apply {
+                put(
+                    "levels",
+                    JSONObject().put(
+                        "8",
+                        JSONObject().apply {
+                            put("handshake", 4)
+                            put("connIdle", 120)
+                            put("uplinkOnly", 1)
+                            put("downlinkOnly", 1)
+                            put("bufferSize", 4)
+                        }
+                    )
+                )
+                put(
+                    "system",
+                    JSONObject().apply {
+                        put("statsInboundUplink", false)
+                        put("statsInboundDownlink", false)
+                        put("statsOutboundUplink", false)
+                        put("statsOutboundDownlink", false)
+                    }
+                )
             }
         )
 

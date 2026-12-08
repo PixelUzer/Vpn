@@ -16,10 +16,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import ru.ruflow.v2raytun.BuildConfig
+import ru.ruflow.v2raytun.core.AppUpdateManager
 import ru.ruflow.v2raytun.core.DiagnosticLogger
 import ru.ruflow.v2raytun.core.RuBypassEngine
 import ru.ruflow.v2raytun.core.ServerPinger
 import ru.ruflow.v2raytun.core.SubscriptionParser
+import ru.ruflow.v2raytun.model.AppUpdateState
 import ru.ruflow.v2raytun.model.ConfigGroup
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
@@ -40,6 +43,7 @@ import ru.ruflow.v2raytun.vpn.RuFlowVpnService
 import ru.ruflow.v2raytun.vpn.TgWsProxyBridge
 import ru.ruflow.v2raytun.vpn.VpnRuntimeState
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
+import java.io.File
 import java.net.URL
 import java.util.UUID
 
@@ -102,7 +106,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
 
+    private val _appUpdateState = MutableStateFlow(
+        AppUpdateState(
+            githubRepo = AppUpdateManager.getConfiguredRepo(application),
+            currentVersionName = BuildConfig.VERSION_NAME,
+            currentVersionCode = BuildConfig.VERSION_CODE,
+            lastCheckedAtMillis = AppUpdateManager.getLastCheckMillis(application).takeIf { it > 0L }
+        )
+    )
+    val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
+
     private var pingJob: Job? = null
+    private var updateJob: Job? = null
 
     init {
         DiagnosticLogger.init(application)
@@ -127,6 +142,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSelfCheck()
         rescanRussianApps()
         syncRuntimeConfig()
+        maybeAutoCheckForUpdates()
     }
 
     private fun applyByeDpiPinning(
@@ -996,6 +1012,202 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearImportStatus() {
         _importStatus.value = null
+    }
+
+    private fun maybeAutoCheckForUpdates() {
+        val ctx = getApplication<Application>()
+        if (!AppUpdateManager.shouldRunAutoCheck(ctx)) return
+        if (!ServerPinger.hasActiveInternet(ctx)) return
+        checkForAppUpdates(manual = false)
+    }
+
+    fun saveUpdateGithubRepo(rawRepo: String, onDone: (String) -> Unit = {}) {
+        val ctx = getApplication<Application>()
+        val normalized = AppUpdateManager.saveConfiguredRepo(ctx, rawRepo)
+        _appUpdateState.value = _appUpdateState.value.copy(
+            githubRepo = normalized,
+            errorMessage = null,
+            statusMessage = if (AppUpdateManager.isValidRepoSlug(normalized)) {
+                "Репозиторий сохранён: $normalized"
+            } else {
+                "Укажите репозиторий в формате owner/repo"
+            }
+        )
+        if (AppUpdateManager.isValidRepoSlug(normalized)) {
+            onDone("Репозиторий GitHub сохранён: $normalized")
+        } else {
+            onDone("Введите репозиторий в формате owner/repo")
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _appUpdateState.value = _appUpdateState.value.copy(bannerDismissed = true)
+    }
+
+    fun checkForAppUpdates(manual: Boolean = true, onDone: (String) -> Unit = {}) {
+        val ctx = getApplication<Application>()
+        val repo = _appUpdateState.value.githubRepo.ifBlank { AppUpdateManager.getConfiguredRepo(ctx) }
+        if (!AppUpdateManager.isValidRepoSlug(repo)) {
+            if (manual) {
+                val msg = "Укажите GitHub-репозиторий (owner/repo) в настройках обновлений"
+                _appUpdateState.value = _appUpdateState.value.copy(errorMessage = msg, statusMessage = null)
+                onDone(msg)
+            }
+            return
+        }
+        if (!ServerPinger.hasActiveInternet(ctx)) {
+            if (manual) {
+                val msg = "Нет подключения к интернету для проверки GitHub Releases"
+                _appUpdateState.value = _appUpdateState.value.copy(errorMessage = msg)
+                onDone(msg)
+            }
+            return
+        }
+        if (_appUpdateState.value.isChecking || _appUpdateState.value.isDownloading) return
+
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            _appUpdateState.value = _appUpdateState.value.copy(
+                githubRepo = repo,
+                isChecking = true,
+                errorMessage = null,
+                statusMessage = if (manual) "Проверяю GitHub Releases ($repo)..." else null
+            )
+
+            val result = AppUpdateManager.checkLatestRelease(repo, BuildConfig.VERSION_NAME)
+            val now = System.currentTimeMillis()
+            AppUpdateManager.saveLastCheckMillis(ctx, now)
+
+            result.onSuccess { rel ->
+                val statusMsg = when {
+                    rel.isNewer && rel.apkDownloadUrl != null ->
+                        "Доступно обновление ${rel.tagName} (готово к установке)"
+                    rel.isNewer ->
+                        "Найден релиз ${rel.tagName} (откройте страницу Releases для загрузки)"
+                    else ->
+                        "Установлена актуальная версия (${BuildConfig.VERSION_NAME}, последний релиз: ${rel.tagName})"
+                }
+                _appUpdateState.value = _appUpdateState.value.copy(
+                    githubRepo = rel.repoSlug,
+                    isChecking = false,
+                    updateAvailable = rel.isNewer,
+                    bannerDismissed = if (rel.isNewer && manual) false else _appUpdateState.value.bannerDismissed,
+                    latestTag = rel.tagName,
+                    releaseTitle = rel.releaseTitle,
+                    releaseNotes = rel.releaseNotes,
+                    releasePageUrl = rel.releasePageUrl,
+                    apkDownloadUrl = rel.apkDownloadUrl,
+                    apkFileName = rel.apkFileName,
+                    apkSizeBytes = rel.apkSizeBytes,
+                    statusMessage = statusMsg,
+                    errorMessage = null,
+                    lastCheckedAtMillis = now
+                )
+                if (manual) onDone(statusMsg)
+            }.onFailure { err ->
+                val msg = err.message ?: "Ошибка проверки обновлений"
+                _appUpdateState.value = _appUpdateState.value.copy(
+                    isChecking = false,
+                    errorMessage = if (manual) msg else null,
+                    statusMessage = null,
+                    lastCheckedAtMillis = now
+                )
+                if (manual) onDone(msg)
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context, onFeedback: (String) -> Unit = {}) {
+        val state = _appUpdateState.value
+        val existingPath = state.downloadedApkPath
+        if (!existingPath.isNullOrBlank()) {
+            val file = File(existingPath)
+            if (file.exists() && file.length() > 100_000L) {
+                installApkFileWithFeedback(context, file, onFeedback)
+                return
+            }
+        }
+
+        val apkUrl = state.apkDownloadUrl
+        if (apkUrl.isNullOrBlank()) {
+            val releaseUrl = state.releasePageUrl
+                ?: state.githubRepo.takeIf { AppUpdateManager.isValidRepoSlug(it) }?.let { "https://github.com/$it/releases" }
+            if (!releaseUrl.isNullOrBlank()) {
+                AppUpdateManager.openReleasesPage(context, releaseUrl)
+                onFeedback("Открыта страница GitHub Releases")
+            } else {
+                onFeedback("APK-файл не найден в последнем релизе")
+            }
+            return
+        }
+        if (state.isDownloading) return
+
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            _appUpdateState.value = _appUpdateState.value.copy(
+                isDownloading = true,
+                downloadProgress = 0,
+                errorMessage = null,
+                statusMessage = "Скачивание ${state.apkFileName ?: "обновления"}..."
+            )
+            val downloadResult = AppUpdateManager.downloadReleaseApk(
+                context = getApplication(),
+                downloadUrl = apkUrl,
+                fileName = state.apkFileName,
+                onProgress = { pct ->
+                    _appUpdateState.value = _appUpdateState.value.copy(
+                        downloadProgress = pct,
+                        statusMessage = "Скачивание обновления: $pct%"
+                    )
+                }
+            )
+            downloadResult.onSuccess { file ->
+                _appUpdateState.value = _appUpdateState.value.copy(
+                    isDownloading = false,
+                    downloadProgress = 100,
+                    downloadedApkPath = file.absolutePath,
+                    statusMessage = "Обновление загружено (${file.name}). Запуск установки...",
+                    errorMessage = null
+                )
+                installApkFileWithFeedback(context, file, onFeedback)
+            }.onFailure { err ->
+                val msg = err.message ?: "Не удалось скачать APK"
+                _appUpdateState.value = _appUpdateState.value.copy(
+                    isDownloading = false,
+                    errorMessage = msg,
+                    statusMessage = null
+                )
+                onFeedback(msg)
+            }
+        }
+    }
+
+    private fun installApkFileWithFeedback(context: Context, file: File, onFeedback: (String) -> Unit) {
+        when (AppUpdateManager.launchApkInstaller(context, file)) {
+            AppUpdateManager.InstallLaunchResult.LAUNCHED_INSTALLER -> {
+                val msg = "Открыт системный установщик обновления"
+                _appUpdateState.value = _appUpdateState.value.copy(statusMessage = msg, errorMessage = null)
+                onFeedback(msg)
+            }
+            AppUpdateManager.InstallLaunchResult.NEEDS_INSTALL_PERMISSION -> {
+                val msg = "Разрешите установку из этого источника в настройках Android и снова нажмите «Установить»"
+                _appUpdateState.value = _appUpdateState.value.copy(statusMessage = msg, errorMessage = null)
+                onFeedback(msg)
+            }
+            AppUpdateManager.InstallLaunchResult.FAILED -> {
+                val msg = "Не удалось открыть установщик APK"
+                _appUpdateState.value = _appUpdateState.value.copy(errorMessage = msg)
+                onFeedback(msg)
+            }
+        }
+    }
+
+    fun openReleasesPage(context: Context) {
+        val state = _appUpdateState.value
+        val url = state.releasePageUrl
+            ?: state.githubRepo.takeIf { AppUpdateManager.isValidRepoSlug(it) }?.let { "https://github.com/$it/releases" }
+            ?: return
+        AppUpdateManager.openReleasesPage(context, url)
     }
 
     private fun syncRuntimeConfig() {

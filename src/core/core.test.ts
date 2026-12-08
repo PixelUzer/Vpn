@@ -380,8 +380,16 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /geosite\.dat/);
   assert.match(workflowContent, /ekstremistov-release\.jks\.b64/);
   assert.match(workflowContent, /ruflowVersionCode/);
-  assert.match(workflowContent, /gradle assembleRelease assembleDebug/);
+  assert.match(workflowContent, /ruflowGithubRepo/);
+  assert.match(workflowContent, /gradle assembleRelease --stacktrace/);
   assert.match(workflowContent, /ekstremistov-net-android16\.apk/);
+  assert.doesNotMatch(workflowContent, /assembleDebug/);
+  assert.doesNotMatch(workflowContent, /action-gh-release/);
+  assert.doesNotMatch(workflowContent, /-debug\.apk/);
+
+  assert.match(gradleContent, /buildConfigField\("String", "GITHUB_REPO"/);
+  assert.doesNotMatch(gradleContent, /versionNameSuffix = "-debug"/);
+  assert.doesNotMatch(gradleContent, /applicationIdSuffix = "\.debug"/);
 
   // ByeDPI / ByeByeDPI emergency mode verification
   const byeDpiBridgePath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/ByeDpiCoreBridge.kt');
@@ -569,7 +577,47 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /tunnelEstablishedInProcess/);
   assert.match(subParserContent, /fun savePersistedConnectionState/);
   assert.match(subParserContent, /fun loadPersistedConnectionState/);
-  assert.match(qsTilesContent, /delay\(1200L\)/);
+  assert.match(qsTilesContent, /delay\(2500L\)/);
+  assert.match(qsTilesContent, /lastRenderedKey/);
+  assert.match(qsTilesContent, /VpnRuntimeState\.reconcileTileStateFast/);
   assert.match(qsTilesContent, /VpnRuntimeState\.hasActiveSystemVpnTransport\(this\)/);
   assert.match(qsTilesContent, /VpnRuntimeState\.hydrateLightweightForTile\(this\)/);
+
+  // 7. GitHub Releases Self-Updater verification (manual releases only, in-app check/download/install)
+  const updaterPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/AppUpdateManager.kt');
+  const filePathsXml = path.join(root, 'android-app/app/src/main/res/xml/file_paths.xml');
+  assert.ok(fs.existsSync(updaterPath), `Missing AppUpdateManager.kt: ${updaterPath}`);
+  const updaterContent = fs.readFileSync(updaterPath, 'utf8');
+  const filePathsContent = fs.readFileSync(filePathsXml, 'utf8');
+
+  assert.match(manifestContent, /REQUEST_INSTALL_PACKAGES/);
+  assert.match(filePathsContent, /apk_updates/);
+  assert.match(updaterContent, /releases\/latest/);
+  assert.match(updaterContent, /isRemoteVersionNewer/);
+  assert.match(updaterContent, /isAllowedGitHubDownloadUrl/);
+  assert.match(updaterContent, /downloadReleaseApk/);
+  assert.match(updaterContent, /launchApkInstaller/);
+  assert.match(updaterContent, /AUTO_CHECK_INTERVAL_MS/);
+  assert.match(modelsContent, /data class AppUpdateState/);
+  assert.match(modelsContent, /UPDATE\("Обновления"\)/);
+  assert.match(viewModelContent, /fun checkForAppUpdates/);
+  assert.match(viewModelContent, /fun downloadAndInstallUpdate/);
+  assert.match(mainScreenContent, /Обновления с GitHub Releases/);
+  assert.match(mainScreenContent, /Проверить обновления/);
+  assert.match(mainScreenContent, /Доступно обновление/);
+
+  // 8. Background Battery Audit optimizations
+  assert.match(pingerContent, /async\(Dispatchers\.IO\)/);
+  assert.match(xrayConfigContent, /"policy"/);
+  assert.match(xrayConfigContent, /put\("connIdle", 120\)/);
+  assert.match(xrayConfigContent, /put\("disableFallbackIfMatch", true\)/);
+  assert.match(diagContent, /FLUSH_DELAY_MS = 15_000L/);
+  assert.match(diagContent, /DateTimeFormatter/);
+  assert.match(vpnServiceContent, /isDeviceInDozeMode/);
+  assert.match(vpnServiceContent, /isBatterySaverActive/);
+  assert.match(vpnServiceContent, /sleepOrWakeWatchdog/);
+  assert.match(vpnServiceContent, /ACTION_SCREEN_ON/);
+  assert.match(vpnServiceContent, /ACTION_DEVICE_IDLE_MODE_CHANGED/);
+  assert.match(vpnServiceContent, /registerDefaultNetworkCallback/);
+  assert.match(vpnServiceContent, /reconcileTileStateFast/);
 });

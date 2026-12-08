@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RssFeed
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -93,6 +95,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import ru.ruflow.v2raytun.core.RuBypassEngine
+import ru.ruflow.v2raytun.model.AppUpdateState
 import ru.ruflow.v2raytun.model.ConfigGroup
 import ru.ruflow.v2raytun.model.ConnectionState
 import ru.ruflow.v2raytun.model.CoreSelfCheck
@@ -154,6 +157,7 @@ fun MainAppScreen(
     val dynamicColor by viewModel.dynamicColor.collectAsState()
     val isImporting by viewModel.isImporting.collectAsState()
     val importStatus by viewModel.importStatus.collectAsState()
+    val appUpdateState by viewModel.appUpdateState.collectAsState()
 
     val errorCount = remember(diagnosticRecords) {
         diagnosticRecords.count { it.severity == LogSeverity.ERROR || it.severity == LogSeverity.CRASH }
@@ -185,6 +189,29 @@ fun MainAppScreen(
                     titleContentColor = MaterialTheme.colorScheme.onSurface
                 ),
                 actions = {
+                    if (selectedTab == 3 || appUpdateState.updateAvailable) {
+                        IconButton(
+                            onClick = {
+                                if (appUpdateState.updateAvailable) {
+                                    selectedTab = 3
+                                    viewModel.downloadAndInstallUpdate(context) { msg ->
+                                        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                } else {
+                                    viewModel.checkForAppUpdates(manual = true) { msg ->
+                                        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = "Проверить обновления",
+                                tint = if (appUpdateState.updateAvailable) EmeraldConnected
+                                else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     Button(
                         onClick = {
                             viewModel.clearImportStatus()
@@ -325,7 +352,14 @@ fun MainAppScreen(
                     },
                     onRequestDeleteAll = { showDeleteAllDialog = true },
                     onOpenImport = { showAddDialog = true },
-                    onDismissCutoff = { viewModel.dismissCutoffBanner() }
+                    onDismissCutoff = { viewModel.dismissCutoffBanner() },
+                    appUpdateState = appUpdateState,
+                    onDownloadAndInstallUpdate = {
+                        viewModel.downloadAndInstallUpdate(context) { msg ->
+                            coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
+                    onDismissUpdateBanner = { viewModel.dismissUpdateBanner() }
                 )
 
                 1 -> RussianAppsTab(
@@ -349,10 +383,27 @@ fun MainAppScreen(
                     settings = watchdogSettings,
                     themeMode = themeMode,
                     dynamicColor = dynamicColor,
+                    appUpdateState = appUpdateState,
                     onUpdateSettings = { viewModel.updateWatchdogSettings(it) },
                     onChangeTheme = { viewModel.setThemeMode(it) },
                     onToggleDynamicColor = { viewModel.setDynamicColor(it) },
-                    onTestFailover = { viewModel.triggerManualFailoverTest() }
+                    onTestFailover = { viewModel.triggerManualFailoverTest() },
+                    onSaveGithubRepo = { repo ->
+                        viewModel.saveUpdateGithubRepo(repo) { msg ->
+                            coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
+                    onCheckUpdates = {
+                        viewModel.checkForAppUpdates(manual = true) { msg ->
+                            coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
+                    onDownloadAndInstallUpdate = {
+                        viewModel.downloadAndInstallUpdate(context) { msg ->
+                            coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
+                    },
+                    onOpenReleasesPage = { viewModel.openReleasesPage(context) }
                 )
 
                 else -> DiagnosticLogsTab(
@@ -469,7 +520,10 @@ private fun HomeServersTab(
     onExportAll: () -> Unit,
     onRequestDeleteAll: () -> Unit,
     onOpenImport: () -> Unit,
-    onDismissCutoff: () -> Unit
+    onDismissCutoff: () -> Unit,
+    appUpdateState: AppUpdateState,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onDismissUpdateBanner: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var collapsedGroupIds by remember { mutableStateOf(setOf<String>()) }
@@ -553,6 +607,79 @@ private fun HomeServersTab(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (appUpdateState.updateAvailable && !appUpdateState.bannerDismissed) {
+            item(key = "app_update_banner") {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Доступно обновление ${appUpdateState.latestTag ?: ""}".trim(),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = appUpdateState.statusMessage ?: "Новая релизная версия в GitHub Releases",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!appUpdateState.isDownloading) {
+                                IconButton(onClick = onDismissUpdateBanner, modifier = Modifier.size(28.dp)) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Скрыть",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (appUpdateState.isDownloading) {
+                            LinearProgressIndicator(
+                                progress = { (appUpdateState.downloadProgress / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                        } else {
+                            Button(
+                                onClick = onDownloadAndInstallUpdate,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (!appUpdateState.downloadedApkPath.isNullOrBlank()) {
+                                        "Установить обновление"
+                                    } else {
+                                        "Скачать и обновить"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (cutoffMessage != null) {
             item(key = "cutoff_banner") {
                 Surface(
@@ -1604,16 +1731,183 @@ private fun WatchdogSettingsTab(
     settings: WatchdogSettings,
     themeMode: ThemeMode,
     dynamicColor: Boolean,
+    appUpdateState: AppUpdateState,
     onUpdateSettings: (WatchdogSettings) -> Unit,
     onChangeTheme: (ThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
-    onTestFailover: () -> Unit
+    onTestFailover: () -> Unit,
+    onSaveGithubRepo: (String) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
+    onOpenReleasesPage: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item(key = "github_updates_card") {
+            var repoInput by remember(appUpdateState.githubRepo) {
+                mutableStateOf(appUpdateState.githubRepo)
+            }
+            val sizeMb = remember(appUpdateState.apkSizeBytes) {
+                appUpdateState.apkSizeBytes?.let { bytes ->
+                    String.format(Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0))
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (appUpdateState.updateAvailable) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Обновления с GitHub Releases",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                            Text(
+                                text = "Текущая версия: ${appUpdateState.currentVersionName} (release #${appUpdateState.currentVersionCode})",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = repoInput,
+                            onValueChange = { repoInput = it },
+                            label = { Text("GitHub репозиторий (owner/repo)", fontSize = 12.sp) },
+                            placeholder = { Text("username/repo", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { onSaveGithubRepo(repoInput) },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("ОК")
+                        }
+                    }
+
+                    if (!appUpdateState.statusMessage.isNullOrBlank()) {
+                        Text(
+                            text = appUpdateState.statusMessage,
+                            fontSize = 12.sp,
+                            color = if (appUpdateState.updateAvailable) EmeraldConnected else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!appUpdateState.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = appUpdateState.errorMessage,
+                            fontSize = 12.sp,
+                            color = CrimsonCutoff
+                        )
+                    }
+
+                    if (appUpdateState.updateAvailable && !appUpdateState.releaseNotes.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.background,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = appUpdateState.releaseNotes.take(450),
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    if (appUpdateState.isDownloading) {
+                        LinearProgressIndicator(
+                            progress = { (appUpdateState.downloadProgress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onCheckUpdates,
+                            enabled = !appUpdateState.isChecking && !appUpdateState.isDownloading,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (appUpdateState.isChecking) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Поиск...", fontSize = 12.sp, maxLines = 1)
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Проверить обновления", fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+
+                        if (appUpdateState.updateAvailable) {
+                            Button(
+                                onClick = onDownloadAndInstallUpdate,
+                                enabled = !appUpdateState.isDownloading,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                val label = when {
+                                    !appUpdateState.downloadedApkPath.isNullOrBlank() -> "Установить"
+                                    sizeMb != null -> "Обновить ($sizeMb)"
+                                    else -> "Обновить"
+                                }
+                                Text(label, fontSize = 12.sp, maxLines = 1)
+                            }
+                        } else if (appUpdateState.githubRepo.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = onOpenReleasesPage,
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Releases", fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Проверка выполняется только при запуске (не чаще 1 раза в 12 ч) или по кнопке — без фоновой нагрузки. Устанавливается только релизная сборка APK поверх текущей с сохранением конфигов.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         item(key = "theme_card") {
             Surface(
                 shape = RoundedCornerShape(18.dp),

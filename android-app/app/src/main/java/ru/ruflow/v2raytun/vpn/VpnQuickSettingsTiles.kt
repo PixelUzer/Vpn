@@ -25,9 +25,16 @@ import ru.ruflow.v2raytun.model.LogCategory
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 object QuickSettingsTileUpdater {
+    private val lastRequestMs = AtomicLong(0L)
+
     fun requestUpdateAll(context: Context) {
+        val now = System.currentTimeMillis()
+        val prev = lastRequestMs.get()
+        if (now - prev < 250L || !lastRequestMs.compareAndSet(prev, now)) return
+
         val appCtx = context.applicationContext
         runCatching {
             TileService.requestListeningState(
@@ -113,15 +120,18 @@ class VpnToggleTileService : TileService() {
 
     private var observeJob: Job? = null
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var lastRenderedKey: String? = null
 
     override fun onTileAdded() {
         super.onTileAdded()
+        lastRenderedKey = null
         VpnRuntimeState.hydrateLightweightForTile(this)
         renderTileState()
     }
 
     override fun onStartListening() {
         super.onStartListening()
+        lastRenderedKey = null
         VpnRuntimeState.hydrateLightweightForTile(this)
         renderTileState()
         observeJob?.cancel()
@@ -135,10 +145,10 @@ class VpnToggleTileService : TileService() {
                     renderTileState()
                 }
             }
-            // While QS shade is open, re-verify actual Android VPN transport every 1.2s so tile never lags or desyncs
+            // While QS shade is open, lightly reconcile OS TRANSPORT_VPN without reparsing settings JSON
             while (isActive) {
-                delay(1200L)
-                VpnRuntimeState.hydrateLightweightForTile(this@VpnToggleTileService)
+                delay(2500L)
+                VpnRuntimeState.reconcileTileStateFast(this@VpnToggleTileService)
                 renderTileState()
             }
         }
@@ -147,6 +157,7 @@ class VpnToggleTileService : TileService() {
     override fun onStopListening() {
         observeJob?.cancel()
         observeJob = null
+        lastRenderedKey = null
         super.onStopListening()
     }
 
@@ -198,42 +209,30 @@ class VpnToggleTileService : TileService() {
     private fun renderTileState() {
         val state = VpnRuntimeState.connectionState.value
         val activeServer = VpnRuntimeState.activeServer.value
-        when (state) {
-            ConnectionState.CONNECTED -> applyTileAppearance(
-                state = Tile.STATE_ACTIVE,
-                label = "Экстремистов.net",
-                subtitle = activeServer?.name ?: "Подключён"
-            )
-            ConnectionState.CONNECTING -> applyTileAppearance(
-                state = Tile.STATE_ACTIVE,
-                label = "Экстремистов.net",
-                subtitle = "Подключение..."
-            )
-            ConnectionState.SWITCHING -> applyTileAppearance(
-                state = Tile.STATE_ACTIVE,
-                label = "Экстремистов.net",
-                subtitle = "Автосмена..."
-            )
+        val (tileState, subtitle) = when (state) {
+            ConnectionState.CONNECTED -> Tile.STATE_ACTIVE to (activeServer?.name ?: "Подключён")
+            ConnectionState.CONNECTING -> Tile.STATE_ACTIVE to "Подключение..."
+            ConnectionState.SWITCHING -> Tile.STATE_ACTIVE to "Автосмена..."
             ConnectionState.PAUSED -> {
                 val resumeAt = VpnRuntimeState.pauseResumeAtMillis.value
-                val subtitle = if (resumeAt != null) {
+                val text = if (resumeAt != null) {
                     val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resumeAt))
                     "Пауза до $time"
                 } else {
                     "На паузе"
                 }
-                applyTileAppearance(
-                    state = Tile.STATE_INACTIVE,
-                    label = "Экстремистов.net",
-                    subtitle = subtitle
-                )
+                Tile.STATE_INACTIVE to text
             }
-            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> applyTileAppearance(
-                state = Tile.STATE_INACTIVE,
-                label = "Экстремистов.net",
-                subtitle = "Отключён"
-            )
+            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> Tile.STATE_INACTIVE to "Отключён"
         }
+        val key = "$tileState|$subtitle"
+        if (key == lastRenderedKey) return
+        lastRenderedKey = key
+        applyTileAppearance(
+            state = tileState,
+            label = "Экстремистов.net",
+            subtitle = subtitle
+        )
     }
 }
 
@@ -248,15 +247,18 @@ class VpnPauseTileService : TileService() {
 
     private var observeJob: Job? = null
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var lastRenderedKey: String? = null
 
     override fun onTileAdded() {
         super.onTileAdded()
+        lastRenderedKey = null
         VpnRuntimeState.hydrateLightweightForTile(this)
         renderTileState()
     }
 
     override fun onStartListening() {
         super.onStartListening()
+        lastRenderedKey = null
         VpnRuntimeState.hydrateLightweightForTile(this)
         renderTileState()
         observeJob?.cancel()
@@ -271,8 +273,8 @@ class VpnPauseTileService : TileService() {
                 }
             }
             while (isActive) {
-                delay(1200L)
-                VpnRuntimeState.hydrateLightweightForTile(this@VpnPauseTileService)
+                delay(2500L)
+                VpnRuntimeState.reconcileTileStateFast(this@VpnPauseTileService)
                 renderTileState()
             }
         }
@@ -281,6 +283,7 @@ class VpnPauseTileService : TileService() {
     override fun onStopListening() {
         observeJob?.cancel()
         observeJob = null
+        lastRenderedKey = null
         super.onStopListening()
     }
 
@@ -343,41 +346,29 @@ class VpnPauseTileService : TileService() {
         val state = VpnRuntimeState.connectionState.value
         val pauseMinutes = VpnRuntimeState.watchdogSettings.pauseDurationMinutes.coerceIn(1, 720)
 
-        when (state) {
-            ConnectionState.CONNECTED -> applyTileAppearance(
-                state = Tile.STATE_ACTIVE,
-                label = "Пауза VPN",
-                subtitle = "Пауза на $pauseMinutes мин"
-            )
-            ConnectionState.CONNECTING -> applyTileAppearance(
-                state = Tile.STATE_ACTIVE,
-                label = "Пауза VPN",
-                subtitle = "Подключение..."
-            )
-            ConnectionState.SWITCHING -> applyTileAppearance(
-                state = Tile.STATE_ACTIVE,
-                label = "Пауза VPN",
-                subtitle = "Автосмена..."
-            )
+        val (tileState, subtitle) = when (state) {
+            ConnectionState.CONNECTED -> Tile.STATE_ACTIVE to "Пауза на $pauseMinutes мин"
+            ConnectionState.CONNECTING -> Tile.STATE_ACTIVE to "Подключение..."
+            ConnectionState.SWITCHING -> Tile.STATE_ACTIVE to "Автосмена..."
             ConnectionState.PAUSED -> {
                 val resumeAt = VpnRuntimeState.pauseResumeAtMillis.value
-                val subtitle = if (resumeAt != null) {
+                val text = if (resumeAt != null) {
                     val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resumeAt))
                     "Пауза до $time"
                 } else {
                     "Пауза $pauseMinutes мин"
                 }
-                applyTileAppearance(
-                    state = Tile.STATE_INACTIVE,
-                    label = "Пауза VPN",
-                    subtitle = subtitle
-                )
+                Tile.STATE_INACTIVE to text
             }
-            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> applyTileAppearance(
-                state = Tile.STATE_INACTIVE,
-                label = "Пауза VPN",
-                subtitle = "Отключён"
-            )
+            ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> Tile.STATE_INACTIVE to "Отключён"
         }
+        val key = "$tileState|$subtitle"
+        if (key == lastRenderedKey) return
+        lastRenderedKey = key
+        applyTileAppearance(
+            state = tileState,
+            label = "Пауза VPN",
+            subtitle = subtitle
+        )
     }
 }
