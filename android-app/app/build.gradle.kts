@@ -19,7 +19,9 @@ android {
             ?.takeIf { it.isNotBlank() }
             ?: "2.2.0"
 
-        val githubRepo = ((project.findProperty("ruflowGithubRepo") as String?) ?: "")
+        val githubRepo = ((project.findProperty("ruflowGithubRepo") as String?)
+            ?.takeIf { it.isNotBlank() }
+            ?: "PixelUzer/ekstremistov-net-vpn")
             .trim()
             .replace("\"", "")
         buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")

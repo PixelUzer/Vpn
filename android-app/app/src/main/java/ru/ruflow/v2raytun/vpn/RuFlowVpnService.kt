@@ -994,7 +994,7 @@ class RuFlowVpnService : VpnService() {
             rawCandidates.sortedBy { it.latencyMs ?: Int.MAX_VALUE }
         }
 
-        val batches = candidates.chunked(4)
+        val batches = candidates.chunked(8)
         for ((batchIdx, batch) in batches.withIndex()) {
             // Re-verify real internet connectivity periodically so a sudden mobile outage aborts immediately
             if (batchIdx > 0 && batchIdx % 2 == 0) {
@@ -1013,7 +1013,8 @@ class RuFlowVpnService : VpnService() {
                             context = this@RuFlowVpnService,
                             server = candidate,
                             maxResponseMs = pingLimitMs,
-                            skipConnectivityProbe = true
+                            skipConnectivityProbe = true,
+                            verifyThroughXray = true
                         ).first
                     }
                 }.awaitAll()

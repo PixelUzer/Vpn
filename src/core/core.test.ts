@@ -400,8 +400,10 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /-keypass:env\s+/);
   assert.match(workflowContent, /RUFLOW_KEYSTORE_BASE64/);
   assert.match(workflowContent, /Clean up temporary signing keystore/);
-  assert.match(workflowContent, /publish_v220/);
-  assert.match(workflowContent, /gh release create "v2\.2\.0"/);
+  assert.match(workflowContent, /contents: read/);
+  assert.doesNotMatch(workflowContent, /contents: write/);
+  assert.doesNotMatch(workflowContent, /publish_v220/);
+  assert.doesNotMatch(workflowContent, /gh release create/);
   assert.match(workflowContent, /ruflowVersionCode/);
   assert.match(workflowContent, /ruflowGithubRepo/);
   assert.match(workflowContent, /gradle assembleRelease --stacktrace/);
@@ -411,6 +413,7 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.doesNotMatch(workflowContent, /-debug\.apk/);
 
   assert.match(gradleContent, /buildConfigField\("String", "GITHUB_REPO"/);
+  assert.match(gradleContent, /PixelUzer\/ekstremistov-net-vpn/);
   assert.match(gradleContent, /"2\.2\.0"/);
   assert.doesNotMatch(gradleContent, /versionNameSuffix = "-debug"/);
   assert.doesNotMatch(gradleContent, /applicationIdSuffix = "\.debug"/);
@@ -647,16 +650,19 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /registerDefaultNetworkCallback/);
   assert.match(vpnServiceContent, /reconcileTileStateFast/);
 
-  // 9. v2.2.0 Offline guard, ping threshold (30..1500ms, 150ms default), error auto-reconnect (15m / 20m Battery Saver) & security audit
+  // 9. Fast 40-worker ping (50/80/120/200ms presets), Material 3 Expressive button shapes, repo rename & security
   const autoReconnectPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/VpnAutoReconnectScheduler.kt');
   assert.ok(fs.existsSync(autoReconnectPath), `Missing VpnAutoReconnectScheduler.kt: ${autoReconnectPath}`);
   const autoReconnectContent = fs.readFileSync(autoReconnectPath, 'utf8');
 
-  assert.match(modelsContent, /val pingMaxResponseMs: Int = 150/);
+  assert.match(modelsContent, /val pingMaxResponseMs: Int = 120/);
   assert.match(modelsContent, /val autoReconnectOnError: Boolean = true/);
   assert.match(modelsContent, /val autoReconnectIntervalMinutes: Int = 15/);
-  assert.match(pingerContent, /DEFAULT_PING_MAX_MS = 150/);
-  assert.match(pingerContent, /coerceIn\(30, 1500\)/);
+  assert.match(pingerContent, /DEFAULT_PING_MAX_MS = 120/);
+  assert.match(pingerContent, /MIN_PING_MAX_MS = 30/);
+  assert.match(pingerContent, /MAX_PING_MAX_MS = 1500/);
+  assert.match(pingerContent, /measureFastTcpPingMs/);
+  assert.match(pingerContent, /maxConcurrency: Int = 40/);
   assert.match(pingerContent, /suspend fun hasRealInternetConnectivity/);
   assert.match(pingerContent, /FAST_IN_TUNNEL_TEST_URL/);
   assert.match(pingerContent, /withTimeoutOrNull/);
@@ -666,6 +672,13 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(manifestContent, /android:allowBackup="false"/);
   assert.match(manifestContent, /VpnAutoReconnectReceiver/);
   assert.match(diagContent, /publicKey\|shortId/);
+  assert.match(updaterContent, /DEFAULT_GITHUB_REPO = "PixelUzer\/ekstremistov-net-vpn"/);
+  assert.match(mainScreenContent, /EightLeafCloverShape/);
+  assert.match(mainScreenContent, /RoundedTriangleShape/);
+  assert.match(mainScreenContent, /OrangeSwitching/);
+  assert.match(mainScreenContent, /Icons\.Rounded\.PriorityHigh/);
+  assert.match(mainScreenContent, /listOf\(50, 80, 120, 200\)/);
+  assert.match(mainScreenContent, /PixelUzer\/ekstremistov-net-vpn/);
   assert.match(mainScreenContent, /Макс\. время ответа сервера \(пинг\)/);
   assert.match(mainScreenContent, /Порог пинга \(30–1500 мс\)/);
   assert.match(mainScreenContent, /Авто-восстановление после ошибки/);

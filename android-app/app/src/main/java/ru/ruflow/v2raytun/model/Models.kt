@@ -166,7 +166,7 @@ data class WatchdogSettings(
     val intervalSec: Int = 30,
     val failureThreshold: Int = 2,
     val timeoutMs: Int = 2500,
-    val pingMaxResponseMs: Int = 150,
+    val pingMaxResponseMs: Int = 120,
     val autoDisconnectWhenEmpty: Boolean = true,
     val autoReconnectOnError: Boolean = true,
     val autoReconnectIntervalMinutes: Int = 15,

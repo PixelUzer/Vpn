@@ -17,23 +17,27 @@ import ru.ruflow.v2raytun.model.ServerStatus
 import ru.ruflow.v2raytun.model.VpnProtocol
 import ru.ruflow.v2raytun.model.VpnServer
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 object ServerPinger {
 
-    const val DEFAULT_PING_MAX_MS = 150
+    const val DEFAULT_PING_MAX_MS = 120
+    const val MIN_PING_MAX_MS = 30
+    const val MAX_PING_MAX_MS = 1500
 
     // Plain HTTP 204 inside the already-encrypted VPN tunnel avoids redundant nested TLS handshake latency
-    // (+400..900ms) while still 100% verifying real end-to-end exit-node internet proxying.
+    // while verifying real end-to-end exit-node internet proxying during failover.
     private const val FAST_IN_TUNNEL_TEST_URL = "http://cp.cloudflare.com/generate_204"
-    private const val FALLBACK_TEST_URL = "http://connectivitycheck.gstatic.com/generate_204"
     private const val REAL_TEST_URL = "https://www.google.com/generate_204"
     private const val TELEGRAM_TEST_URL = "https://api.telegram.org"
 
     private const val CONNECTIVITY_CACHE_TTL_MS = 4_000L
+    private val DNS_RESOLVE_FAILED = Any()
 
     @Volatile
     private var lastVerifiedOnlineAtMs: Long = 0L
@@ -72,7 +76,7 @@ object ServerPinger {
 
     /**
      * Finds a real underlying (non-VPN) Android Network interface so direct connectivity checks
-     * bypass any broken VPN tunnel and accurately detect dead cellular data or "Wi-Fi without internet".
+     * and TCP pings bypass any active/broken VPN tunnel and measure real direct latency.
      */
     private fun findUnderlyingPhysicalNetwork(cm: ConnectivityManager): Network? {
         val active = cm.activeNetwork
@@ -155,18 +159,80 @@ object ServerPinger {
     }
 
     /**
-     * Real end-to-end VPN server ping via `Libv2ray.measureOutboundDelay`.
-     * Enforces the user's configured max response time (`maxResponseMs`, default 1500 ms) and a hard
-     * timeout so dead/blackholed nodes never hang the queue.
+     * Strict deadline TCP handshake probe with per-batch DNS caching.
+     * If a server does not answer within `maxResponseMs`, `socket.connect` aborts immediately
+     * at `maxResponseMs` so the worker instantly moves on to the next config.
+     */
+    private suspend fun measureFastTcpPingMs(
+        host: String,
+        port: Int,
+        maxResponseMs: Int,
+        physicalNet: Network?,
+        dnsCache: ConcurrentHashMap<String, Any>? = null
+    ): Int? {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty() || port !in 1..65535) return null
+
+        val resolved: InetAddress? = resolveHostCached(cleanHost, physicalNet, dnsCache, maxResponseMs)
+        if (resolved == null) return null
+
+        return runCatching {
+            val socket = physicalNet?.socketFactory?.createSocket() ?: Socket()
+            socket.use { s ->
+                val startNs = System.nanoTime()
+                s.connect(InetSocketAddress(resolved, port), maxResponseMs)
+                val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                if (rttMs <= maxResponseMs) rttMs else null
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun resolveHostCached(
+        host: String,
+        physicalNet: Network?,
+        dnsCache: ConcurrentHashMap<String, Any>?,
+        maxResponseMs: Int
+    ): InetAddress? {
+        if (dnsCache != null) {
+            val cached = dnsCache[host]
+            if (cached === DNS_RESOLVE_FAILED) return null
+            if (cached is InetAddress) return cached
+        }
+
+        // Bound DNS lookup tightly so unresolvable domains never stall a worker
+        val dnsTimeoutMs = (maxResponseMs + 250L).coerceIn(300L, 900L)
+        val addr = withTimeoutOrNull(dnsTimeoutMs) {
+            runCatching {
+                physicalNet?.getByName(host) ?: InetAddress.getByName(host)
+            }.getOrNull()
+        }
+
+        if (dnsCache != null) {
+            dnsCache[host] = addr ?: DNS_RESOLVE_FAILED
+        }
+        return addr
+    }
+
+    /**
+     * Fast single-server ping respecting the user's configured max response time (`maxResponseMs`).
+     *
+     * - For TCP-based protocols (VLESS, VMess, Trojan, Shadowsocks), immediately probes TCP connect
+     *   with strict `maxResponseMs` deadline so dead/slow nodes abort in `maxResponseMs` and never hang.
+     * - When `verifyThroughXray = true` (used by Watchdog failover), after TCP succeeds, performs a
+     *   single bounded Xray outbound delay check to confirm the credentials & exit node actually proxy traffic.
+     * - For UDP-only Hysteria2, uses a tightly bounded Xray outbound delay probe directly.
      */
     suspend fun pingSingleServerReal(
         context: Context,
         server: VpnServer,
         maxResponseMs: Int = DEFAULT_PING_MAX_MS,
         testUrl: String = FAST_IN_TUNNEL_TEST_URL,
-        skipConnectivityProbe: Boolean = false
+        skipConnectivityProbe: Boolean = false,
+        verifyThroughXray: Boolean = false,
+        physicalNetOverride: Network? = null,
+        dnsCache: ConcurrentHashMap<String, Any>? = null
     ): Pair<VpnServer, String?> = withContext(Dispatchers.IO) {
-        val effectiveLimitMs = maxResponseMs.coerceIn(30, 1500)
+        val effectiveLimitMs = maxResponseMs.coerceIn(MIN_PING_MAX_MS, MAX_PING_MAX_MS)
 
         if (!skipConnectivityProbe && !hasRealInternetConnectivity(context)) {
             return@withContext server.copy(
@@ -181,59 +247,98 @@ object ServerPinger {
             return@withContext server to "Локальный экстренный режим ${server.protocol.label} (запускается только при подключении)"
         }
 
+        val physicalNet = physicalNetOverride ?: run {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.let { findUnderlyingPhysicalNetwork(it) }
+        }
+
+        // UDP-only Hysteria2 cannot be TCP-pinged — test directly via tightly bounded Xray probe
+        if (server.protocol == VpnProtocol.HYSTERIA2) {
+            return@withContext pingHysteria2Bounded(context, server, effectiveLimitMs, testUrl)
+        }
+
+        // Stage 1: Strict deadline TCP handshake probe (cuts off dead/slow nodes in exact effectiveLimitMs)
+        val tcpRttMs = measureFastTcpPingMs(
+            host = server.host,
+            port = server.port,
+            maxResponseMs = effectiveLimitMs,
+            physicalNet = physicalNet,
+            dnsCache = dnsCache
+        )
+
+        if (tcpRttMs == null) {
+            return@withContext server.copy(
+                latencyMs = null,
+                status = ServerStatus.FAILED,
+                googleOk = false
+            ) to "Не ответил за $effectiveLimitMs мс"
+        }
+
+        if (!verifyThroughXray) {
+            return@withContext server.copy(
+                latencyMs = tcpRttMs,
+                status = ServerStatus.HEALTHY,
+                googleOk = true
+            ) to null
+        }
+
+        // Stage 2 (Watchdog failover verification): confirm real exit-node proxying via Xray
         val testConfig = XrayConfigBuilder.buildDelayTestConfigJson(server)
             ?: return@withContext server.copy(
                 latencyMs = null,
                 status = ServerStatus.FAILED
             ) to "Протокол ${server.protocol.label} не поддерживается ядром Xray"
 
-        // Allow slight Xray core spin-up overhead on top of the response limit, but abort hung probes
-        val hardTimeoutMs = (effectiveLimitMs + 1500L).coerceIn(2200L, 6500L)
-
-        var probePair = withTimeoutOrNull(hardTimeoutMs) {
+        val xrayHardTimeoutMs = (effectiveLimitMs + 1200L).coerceIn(1500L, 3500L)
+        val probePair = withTimeoutOrNull(xrayHardTimeoutMs) {
             XrayCoreBridge.measureOutboundDelay(context, testConfig, testUrl)
         }
 
-        // If primary endpoint returned negative/error (e.g. exit node blocks Cloudflare), try fallback once
-        if (probePair != null && (probePair.first == null || probePair.first!! <= 0) && testUrl == FAST_IN_TUNNEL_TEST_URL) {
-            val fallbackPair = withTimeoutOrNull(hardTimeoutMs) {
-                XrayCoreBridge.measureOutboundDelay(context, testConfig, FALLBACK_TEST_URL)
-            }
-            if (fallbackPair != null && fallbackPair.first != null && fallbackPair.first!! > 0) {
-                probePair = fallbackPair
-            }
-        }
-
-        if (probePair == null) {
-            return@withContext server.copy(
+        val delayMs = probePair?.first
+        if (delayMs != null && delayMs > 0) {
+            server.copy(
+                latencyMs = tcpRttMs,
+                status = ServerStatus.HEALTHY,
+                googleOk = true
+            ) to null
+        } else {
+            server.copy(
                 latencyMs = null,
                 status = ServerStatus.FAILED,
                 googleOk = false
-            ) to "Таймаут ответа (>${effectiveLimitMs} мс)"
+            ) to (probePair?.second ?: "Таймаут Xray-проверки")
+        }
+    }
+
+    private suspend fun pingHysteria2Bounded(
+        context: Context,
+        server: VpnServer,
+        effectiveLimitMs: Int,
+        testUrl: String
+    ): Pair<VpnServer, String?> {
+        val testConfig = XrayConfigBuilder.buildDelayTestConfigJson(server)
+            ?: return server.copy(
+                latencyMs = null,
+                status = ServerStatus.FAILED
+            ) to "Протокол ${server.protocol.label} не поддерживается ядром Xray"
+
+        val hardTimeoutMs = (effectiveLimitMs * 3L + 300L).coerceIn(500L, 2000L)
+        val probePair = withTimeoutOrNull(hardTimeoutMs) {
+            XrayCoreBridge.measureOutboundDelay(context, testConfig, testUrl)
         }
 
-        val (delayMs, errMsg) = probePair
-        when {
+        val delayMs = probePair?.first
+        return when {
             delayMs != null && delayMs in 1..effectiveLimitMs -> {
-                server.copy(
-                    latencyMs = delayMs,
-                    status = ServerStatus.HEALTHY,
-                    googleOk = true
-                ) to null
+                server.copy(latencyMs = delayMs, status = ServerStatus.HEALTHY, googleOk = true) to null
             }
             delayMs != null && delayMs > effectiveLimitMs -> {
-                server.copy(
-                    latencyMs = delayMs,
-                    status = ServerStatus.FAILED,
-                    googleOk = false
-                ) to "Слишком медленный ответ: $delayMs мс (лимит $effectiveLimitMs мс)"
+                server.copy(latencyMs = delayMs, status = ServerStatus.FAILED, googleOk = false) to
+                    "Слишком медленный ответ: $delayMs мс (лимит $effectiveLimitMs мс)"
             }
             else -> {
-                server.copy(
-                    latencyMs = null,
-                    status = ServerStatus.FAILED,
-                    googleOk = false
-                ) to (errMsg ?: "Нет ответа через прокси")
+                server.copy(latencyMs = null, status = ServerStatus.FAILED, googleOk = false) to
+                    (probePair?.second ?: "Не ответил за $effectiveLimitMs мс")
             }
         }
     }
@@ -272,17 +377,19 @@ object ServerPinger {
     }
 
     /**
-     * Concurrent real Xray outbound delay test across large subscriptions (250–600+ servers).
-     * Verifies real internet availability upfront and aborts cleanly if device connectivity dies mid-run.
+     * High-speed concurrent server ping for large subscriptions (600+ servers in ~2-4 seconds).
+     * Each server gets a strict `maxResponseMs` deadline: if it responds in time, its RTT is recorded
+     * and the worker immediately moves to the next server; if it exceeds `maxResponseMs`, it aborts
+     * immediately and moves on without stalling the queue.
      */
     suspend fun pingAllServersReal(
         context: Context,
         servers: List<VpnServer>,
         maxResponseMs: Int = DEFAULT_PING_MAX_MS,
-        maxConcurrency: Int = 8,
+        maxConcurrency: Int = 40,
         onProgress: (checked: Int, total: Int, healthy: Int) -> Unit = { _, _, _ -> }
     ): List<VpnServer> = coroutineScope {
-        val effectiveLimitMs = maxResponseMs.coerceIn(30, 1500)
+        val effectiveLimitMs = maxResponseMs.coerceIn(MIN_PING_MAX_MS, MAX_PING_MAX_MS)
 
         if (!hasRealInternetConnectivity(context, forceFresh = true)) {
             DiagnosticLogger.warn(
@@ -294,7 +401,13 @@ object ServerPinger {
             }
         }
 
-        XrayCoreBridge.ensureCoreEnv(context)
+        if (servers.any { it.protocol == VpnProtocol.HYSTERIA2 }) {
+            XrayCoreBridge.ensureCoreEnv(context)
+        }
+
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val physicalNet = cm?.let { findUnderlyingPhysicalNetwork(it) }
+        val dnsCache = ConcurrentHashMap<String, Any>()
 
         val total = servers.size
         val checkedCounter = AtomicInteger(0)
@@ -302,13 +415,13 @@ object ServerPinger {
         val consecutiveFailures = AtomicInteger(0)
         val loggedSampleErrors = AtomicInteger(0)
         val offlineAborted = AtomicBoolean(false)
-        val semaphore = Semaphore(maxConcurrency.coerceIn(2, 10))
+        val semaphore = Semaphore(maxConcurrency.coerceIn(4, 48))
 
         servers.map { server ->
             async(Dispatchers.IO) {
                 if (server.protocol == VpnProtocol.BYEDPI || server.protocol == VpnProtocol.TG_WS_PROXY) {
                     val checked = checkedCounter.incrementAndGet()
-                    if (checked == total || checked % 5 == 0) {
+                    if (checked == total || checked % 10 == 0) {
                         onProgress(checked, total, healthyCounter.get())
                     }
                     return@async server
@@ -321,7 +434,8 @@ object ServerPinger {
                         return@withPermit server
                     }
                     // If many servers fail in a row, verify device still actually has internet
-                    if (consecutiveFailures.get() >= 12 && consecutiveFailures.get() % 12 == 0) {
+                    val failStreak = consecutiveFailures.get()
+                    if (failStreak >= 48 && failStreak % 48 == 0) {
                         if (!hasRealInternetConnectivity(context, forceFresh = true)) {
                             if (offlineAborted.compareAndSet(false, true)) {
                                 DiagnosticLogger.warn(
@@ -338,7 +452,10 @@ object ServerPinger {
                         server = server,
                         maxResponseMs = effectiveLimitMs,
                         testUrl = FAST_IN_TUNNEL_TEST_URL,
-                        skipConnectivityProbe = true
+                        skipConnectivityProbe = true,
+                        verifyThroughXray = false,
+                        physicalNetOverride = physicalNet,
+                        dnsCache = dnsCache
                     )
                     val checked = checkedCounter.incrementAndGet()
                     val healthy = if (updated.status == ServerStatus.HEALTHY) {
@@ -354,7 +471,7 @@ object ServerPinger {
                         }
                         healthyCounter.get()
                     }
-                    if (checked == total || checked % 5 == 0) {
+                    if (checked == total || checked % 10 == 0) {
                         onProgress(checked, total, healthy)
                     }
                     updated

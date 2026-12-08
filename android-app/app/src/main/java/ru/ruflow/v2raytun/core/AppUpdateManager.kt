@@ -33,6 +33,7 @@ object AppUpdateManager {
     private const val PREFS_NAME = "ruflow_updater_prefs"
     private const val KEY_GITHUB_REPO = "github_repo"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
+    const val DEFAULT_GITHUB_REPO = "PixelUzer/ekstremistov-net-vpn"
     const val AUTO_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
 
     private val repoSlugRegex = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -58,9 +59,18 @@ object AppUpdateManager {
 
     fun getConfiguredRepo(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val defaultRepo = normalizeRepoSlug(BuildConfig.GITHUB_REPO).ifBlank { DEFAULT_GITHUB_REPO }
         val saved = prefs.getString(KEY_GITHUB_REPO, null)?.trim().orEmpty()
-        if (saved.isNotEmpty()) return normalizeRepoSlug(saved)
-        return normalizeRepoSlug(BuildConfig.GITHUB_REPO)
+        if (saved.isNotEmpty()) {
+            val normalizedSaved = normalizeRepoSlug(saved)
+            // Seamless migration after repository rename from PixelUzer/Vpn -> PixelUzer/ekstremistov-net-vpn
+            if (normalizedSaved.equals("PixelUzer/Vpn", ignoreCase = true)) {
+                prefs.edit().putString(KEY_GITHUB_REPO, defaultRepo).apply()
+                return defaultRepo
+            }
+            return normalizedSaved
+        }
+        return defaultRepo
     }
 
     fun saveConfiguredRepo(context: Context, rawInput: String): String {
@@ -154,7 +164,7 @@ object AppUpdateManager {
         runCatching {
             val slug = normalizeRepoSlug(repoSlug)
             require(isValidRepoSlug(slug)) {
-                "Укажите репозиторий в формате owner/repo (например: user/ekstremistov-net)"
+                "Укажите репозиторий в формате owner/repo (например: PixelUzer/ekstremistov-net-vpn)"
             }
 
             DiagnosticLogger.info(LogCategory.UPDATE, "Проверка GitHub Releases для $slug (текущая: $currentVersionName)")

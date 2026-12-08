@@ -819,17 +819,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            _pingSummary.value = "Реальный Xray-пинг (≤ $limitMs мс): 0 из ${regularSnapshot.size}..."
+            _pingSummary.value = "Быстрый пинг (≤ $limitMs мс): 0 из ${regularSnapshot.size}..."
             DiagnosticLogger.info(
                 LogCategory.PING,
-                "Старт реального Xray-пинга для ${regularSnapshot.size} серверов (порог ≤ $limitMs мс)"
+                "Старт быстрого пинга для ${regularSnapshot.size} серверов (порог ≤ $limitMs мс, 40 потоков)"
             )
             try {
                 val testedRegular = ServerPinger.pingAllServersReal(
                     context = ctx,
                     servers = regularSnapshot,
                     maxResponseMs = limitMs,
-                    maxConcurrency = 8,
+                    maxConcurrency = 40,
                     onProgress = { checked, total, healthy ->
                         _pingSummary.value = "Проверено $checked из $total · рабочих (≤ $limitMs мс): $healthy"
                     }

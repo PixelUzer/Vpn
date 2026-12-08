@@ -1,5 +1,10 @@
 package ru.ruflow.v2raytun.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.Search
@@ -74,6 +80,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -84,13 +91,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
@@ -120,6 +134,75 @@ import ru.ruflow.v2raytun.ui.theme.V2RayAccentBlue
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
+
+private val OrangeSwitching = Color(0xFFF97316)
+
+/**
+ * Material 3 Expressive 8-leaf clover shape (Pixel setup style).
+ * Renders 8 plump scalloped lobes that smoothly rotate while connecting or searching for a server.
+ */
+private object EightLeafCloverShape : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val maxRadius = minOf(size.width, size.height) / 2f
+        val steps = 160
+        val path = Path()
+        for (i in 0 until steps) {
+            val theta = (2.0 * PI * i) / steps
+            val wave = (0.5 - 0.5 * cos(8.0 * theta)).coerceIn(0.0, 1.0)
+            val radius = maxRadius * (0.87 + 0.13 * wave.pow(0.65)).toFloat()
+            val x = cx + radius * cos(theta).toFloat()
+            val y = cy + radius * sin(theta).toFloat()
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        return Outline.Generic(path)
+    }
+}
+
+/**
+ * Material 3 Expressive rounded triangle shape used when VPN has stopped due to an error.
+ */
+private object RoundedTriangleShape : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline {
+        val w = size.width
+        val h = size.height
+        val v0x = w * 0.50f
+        val v0y = h * 0.08f
+        val v1x = w * 0.94f
+        val v1y = h * 0.86f
+        val v2x = w * 0.06f
+        val v2y = h * 0.86f
+        val corner = 0.21f
+
+        fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
+
+        val path = Path().apply {
+            moveTo(lerp(v0x, v1x, corner), lerp(v0y, v1y, corner))
+            lineTo(lerp(v1x, v0x, corner), lerp(v1y, v0y, corner))
+            quadraticTo(v1x, v1y, lerp(v1x, v2x, corner), lerp(v1y, v2y, corner))
+            lineTo(lerp(v2x, v1x, corner), lerp(v2y, v1y, corner))
+            quadraticTo(v2x, v2y, lerp(v2x, v0x, corner), lerp(v2y, v0y, corner))
+            lineTo(lerp(v0x, v2x, corner), lerp(v0y, v2y, corner))
+            quadraticTo(v0x, v0y, lerp(v0x, v1x, corner), lerp(v0y, v1y, corner))
+            close()
+        }
+        return Outline.Generic(path)
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -567,9 +650,11 @@ private fun HomeServersTab(
     }
 
     val isConnected = connectionState == ConnectionState.CONNECTED
+    val isConnecting = connectionState == ConnectionState.CONNECTING
+    val isSwitching = connectionState == ConnectionState.SWITCHING
     val isPaused = connectionState == ConnectionState.PAUSED
-    val isBusy = connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.SWITCHING
     val isCutoff = connectionState == ConnectionState.FAILED_CUTOFF
+    val isSpinning = isConnecting || isSwitching
 
     val resumeTimeText = remember(pauseResumeAtMillis) {
         pauseResumeAtMillis?.let {
@@ -577,29 +662,63 @@ private fun HomeServersTab(
         }
     }
 
-    val heroColor = when {
-        isConnected -> EmeraldConnected
-        isPaused -> AmberWarning
-        isCutoff -> CrimsonCutoff
-        else -> MaterialTheme.colorScheme.primary
+    val targetHeroColor = when (connectionState) {
+        ConnectionState.CONNECTING, ConnectionState.CONNECTED -> EmeraldConnected
+        ConnectionState.SWITCHING -> OrangeSwitching
+        ConnectionState.PAUSED -> AmberWarning
+        ConnectionState.FAILED_CUTOFF -> CrimsonCutoff
+        ConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
+    }
+
+    val heroColor by animateColorAsState(
+        targetValue = targetHeroColor,
+        animationSpec = tween(durationMillis = 360),
+        label = "vpnHeroColor"
+    )
+
+    // Smooth Pixel-style continuous rotation while connecting/searching, decelerating cleanly to a freeze when connected
+    val cloverRotation = remember { Animatable(0f) }
+    LaunchedEffect(isSpinning) {
+        if (isSpinning) {
+            while (true) {
+                cloverRotation.animateTo(
+                    targetValue = cloverRotation.value + 360f,
+                    animationSpec = tween(durationMillis = 4800, easing = LinearEasing)
+                )
+            }
+        } else if (cloverRotation.value != 0f) {
+            cloverRotation.animateTo(
+                targetValue = cloverRotation.value + 14f,
+                animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+            )
+        }
     }
 
     val heroButtonLabel = when (connectionState) {
         ConnectionState.CONNECTED -> "Отключить VPN"
         ConnectionState.CONNECTING -> "Подключение..."
-        ConnectionState.SWITCHING -> "Автосмена..."
+        ConnectionState.SWITCHING -> "Поиск сервера..."
         ConnectionState.PAUSED -> "Включить сейчас"
-        ConnectionState.FAILED_CUTOFF -> "Повторить"
+        ConnectionState.FAILED_CUTOFF -> "Включить VPN"
         ConnectionState.DISCONNECTED -> "Включить VPN"
     }
 
     val readoutLabel = when {
         isConnected -> "Подключён к серверу"
+        isConnecting -> "Подключение к серверу..."
+        isSwitching -> "Потеря сети · поиск другого сервера..."
         isPaused -> "Пауза $pauseDurationMinutes мин · автозапуск в ${resumeTimeText ?: "скоро"}"
-        isBusy -> "Установка соединения..."
-        isCutoff -> "VPN отключён · нет рабочих серверов"
+        isCutoff -> "VPN отключён с ошибкой"
         activeServer != null -> "Выбранный профиль (VPN отключён)"
         else -> "Профиль не выбран"
+    }
+
+    val readoutColor = when {
+        isConnected || isConnecting -> EmeraldConnected
+        isSwitching -> OrangeSwitching
+        isCutoff -> CrimsonCutoff
+        isPaused -> AmberWarning
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     LazyColumn(
@@ -717,7 +836,7 @@ private fun HomeServersTab(
             }
         }
 
-        // Giant Material 3 Hero VPN Toggle + Active Server Readout
+        // Material 3 Expressive (Pixel setup style) Animated Hero VPN Toggle + Active Server Readout
         item(key = "hero_vpn_button") {
             Surface(
                 shape = RoundedCornerShape(24.dp),
@@ -731,37 +850,67 @@ private fun HomeServersTab(
                         .padding(vertical = 26.dp, horizontal = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    val activeShape: Shape = if (isCutoff) RoundedTriangleShape else EightLeafCloverShape
+                    val activeRotation = if (isCutoff) 0f else cloverRotation.value
+
                     Box(
-                        modifier = Modifier
-                            .size(196.dp)
-                            .clip(CircleShape)
-                            .background(heroColor.copy(alpha = 0.16f)),
+                        modifier = Modifier.size(204.dp),
                         contentAlignment = Alignment.Center
                     ) {
+                        // Outer soft halo in matching Material 3 Expressive shape
                         Box(
                             modifier = Modifier
-                                .size(176.dp)
-                                .clip(CircleShape)
+                                .size(204.dp)
+                                .graphicsLayer {
+                                    rotationZ = if (isCutoff) 0f else -activeRotation * 0.45f
+                                }
+                                .clip(activeShape)
+                                .background(heroColor.copy(alpha = 0.18f))
+                        )
+
+                        // Rotating (or frozen) main expressive button surface
+                        Box(
+                            modifier = Modifier
+                                .size(182.dp)
+                                .graphicsLayer {
+                                    rotationZ = activeRotation
+                                }
+                                .clip(activeShape)
                                 .background(heroColor)
-                                .clickable(onClick = onToggleVpn),
-                            contentAlignment = Alignment.Center
+                                .clickable(onClick = onToggleVpn)
+                        )
+
+                        // Upright foreground icon + label (stays completely horizontal while clover spins behind it)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .size(182.dp)
+                                .padding(
+                                    top = if (isCutoff) 38.dp else 0.dp,
+                                    start = 16.dp,
+                                    end = 16.dp
+                                )
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PowerSettingsNew,
-                                    contentDescription = heroButtonLabel,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(56.dp)
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = heroButtonLabel,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
+                            Icon(
+                                imageVector = if (isCutoff) {
+                                    Icons.Rounded.PriorityHigh
+                                } else {
+                                    Icons.Rounded.PowerSettingsNew
+                                },
+                                contentDescription = heroButtonLabel,
+                                tint = Color.White,
+                                modifier = Modifier.size(if (isCutoff) 50.dp else 54.dp)
+                            )
+                            Spacer(modifier = Modifier.height(if (isCutoff) 4.dp else 6.dp))
+                            Text(
+                                text = heroButtonLabel,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isCutoff) 14.sp else 15.sp,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1
+                            )
                         }
                     }
 
@@ -771,7 +920,7 @@ private fun HomeServersTab(
                         text = readoutLabel,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (isConnected) EmeraldConnected else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = readoutColor
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -1802,7 +1951,7 @@ private fun WatchdogSettingsTab(
                             value = repoInput,
                             onValueChange = { repoInput = it },
                             label = { Text("GitHub репозиторий (owner/repo)", fontSize = 12.sp) },
-                            placeholder = { Text("username/repo", fontSize = 12.sp) },
+                            placeholder = { Text("PixelUzer/ekstremistov-net-vpn", fontSize = 12.sp) },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f)
@@ -1953,7 +2102,7 @@ private fun WatchdogSettingsTab(
             var pingThresholdInput by remember(settings.pingMaxResponseMs) {
                 mutableStateOf(settings.pingMaxResponseMs.toString())
             }
-            val pingPresets = listOf(80, 150, 500, 1500)
+            val pingPresets = listOf(50, 80, 120, 200)
 
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1997,7 +2146,7 @@ private fun WatchdogSettingsTab(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Сервер считается рабочим и попадает в автосмену, если отвечает быстрее заданного порога (диапазон 30–1500 мс, по умолчанию 150 мс).",
+                        text = "Если сервер не отвечает за указанное время, проверка сразу переходит к следующему. Быстрые пресеты: 50 / 80 / 120 / 200 мс (ручной ввод 30–1500 мс, по умолчанию 120 мс).",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
