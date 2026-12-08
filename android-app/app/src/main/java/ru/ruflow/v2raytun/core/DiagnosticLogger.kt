@@ -232,7 +232,10 @@ object DiagnosticLogger {
             sb.appendLine()
             sb.appendLine("--- Sanitized Active Xray Routing Snapshot ---")
             val sanitized = activeConfigPreview
-                .replace(Regex("\"(id|password)\"\\s*:\\s*\"[^\"]+\""), "\"$1\": \"***REDACTED***\"")
+                .replace(
+                    Regex("\"(id|password|auth|publicKey|shortId|pinnedPeerCertSha256)\"\\s*:\\s*\"[^\"]+\""),
+                    "\"$1\": \"***REDACTED***\""
+                )
             sb.appendLine(sanitized.take(2000))
         }
 

@@ -41,6 +41,7 @@ import ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge
 import ru.ruflow.v2raytun.vpn.QuickSettingsTileUpdater
 import ru.ruflow.v2raytun.vpn.RuFlowVpnService
 import ru.ruflow.v2raytun.vpn.TgWsProxyBridge
+import ru.ruflow.v2raytun.vpn.VpnAutoReconnectScheduler
 import ru.ruflow.v2raytun.vpn.VpnRuntimeState
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
 import java.io.File
@@ -546,6 +547,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateWatchdogSettings(settings: WatchdogSettings) {
         val prev = _watchdogSettings.value
         val sanitized = settings.copy(
+            pingMaxResponseMs = settings.pingMaxResponseMs.coerceIn(500, 5000),
+            autoReconnectIntervalMinutes = settings.autoReconnectIntervalMinutes.coerceIn(5, 120),
             pauseDurationMinutes = settings.pauseDurationMinutes.coerceIn(1, 720),
             byeDpiCmdArgs = settings.byeDpiCmdArgs.trim().ifBlank { ByeDpiCoreBridge.DEFAULT_ARGS },
             tgWsCustomCfDomain = settings.tgWsCustomCfDomain.trim()
@@ -635,6 +638,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 LogCategory.WATCHDOG,
                 "Приоритет экстренного автовыбора при сбое VPN: ${sanitized.emergencyFallbackPriority.label}"
             )
+        }
+
+        if (!sanitized.autoReconnectOnError) {
+            VpnAutoReconnectScheduler.cancel(getApplication())
+        } else if (
+            connectionState.value == ConnectionState.FAILED_CUTOFF &&
+            (prev.autoReconnectOnError != sanitized.autoReconnectOnError ||
+                prev.autoReconnectIntervalMinutes != sanitized.autoReconnectIntervalMinutes)
+        ) {
+            VpnAutoReconnectScheduler.scheduleAfterError(getApplication(), sanitized)
         }
 
         syncRuntimeConfig()
@@ -746,13 +759,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val ctx = getApplication<Application>()
-        if (!ServerPinger.hasActiveInternet(ctx)) {
-            _pingSummary.value = "Нет подключения к интернету — проверка невозможна"
-            return
-        }
+        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(500, 5000)
         viewModelScope.launch {
             _pingingServerId.value = server.id
-            val (tested, errMsg) = ServerPinger.pingSingleServerReal(ctx, server)
+            if (!ServerPinger.hasRealInternetConnectivity(ctx, forceFresh = true)) {
+                _pingSummary.value = "Нет рабочего подключения к интернету — проверка отменена"
+                _pingingServerId.value = null
+                return@launch
+            }
+            val (tested, errMsg) = ServerPinger.pingSingleServerReal(
+                context = ctx,
+                server = server,
+                maxResponseMs = limitMs,
+                skipConnectivityProbe = true
+            )
             val updated = applyByeDpiPinning(_servers.value.map { if (it.id == tested.id) tested else it })
             _servers.value = updated
             VpnRuntimeState.serverPool = updated
@@ -761,9 +781,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 VpnRuntimeState.setActiveServer(tested)
             }
             val msg = if (tested.status == ServerStatus.HEALTHY) {
-                "«${tested.name}» работает · ${tested.latencyMs} мс (через Xray)"
+                "«${tested.name}» работает · ${tested.latencyMs} мс (порог ≤ $limitMs мс)"
             } else {
-                "«${tested.name}» не отвечает (${errMsg ?: "сбой"})"
+                "«${tested.name}» не прошёл проверку (${errMsg ?: "сбой"})"
             }
             _pingSummary.value = msg
             DiagnosticLogger.info(LogCategory.PING, msg)
@@ -785,27 +805,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val ctx = getApplication<Application>()
-        if (!ServerPinger.hasActiveInternet(ctx)) {
-            val offlineMsg = "Нет подключения к интернету — реальный Xray-пинг отменён"
-            _pingSummary.value = offlineMsg
-            DiagnosticLogger.warn(LogCategory.PING, offlineMsg)
-            return
-        }
+        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(500, 5000)
 
         pingJob = viewModelScope.launch {
             _isPinging.value = true
-            _pingSummary.value = "Реальный Xray-пинг 0 из ${regularSnapshot.size}..."
+            _pingSummary.value = "Проверяю наличие интернета..."
+            if (!ServerPinger.hasRealInternetConnectivity(ctx, forceFresh = true)) {
+                val offlineMsg = "Нет рабочего подключения к интернету — пинг серверов отменён"
+                _pingSummary.value = offlineMsg
+                DiagnosticLogger.warn(LogCategory.PING, offlineMsg)
+                _isPinging.value = false
+                pingJob = null
+                return@launch
+            }
+
+            _pingSummary.value = "Реальный Xray-пинг (≤ $limitMs мс): 0 из ${regularSnapshot.size}..."
             DiagnosticLogger.info(
                 LogCategory.PING,
-                "Старт реального Xray-пинга (measureOutboundDelay) для ${regularSnapshot.size} серверов"
+                "Старт реального Xray-пинга для ${regularSnapshot.size} серверов (порог ≤ $limitMs мс)"
             )
             try {
                 val testedRegular = ServerPinger.pingAllServersReal(
                     context = ctx,
                     servers = regularSnapshot,
+                    maxResponseMs = limitMs,
                     maxConcurrency = 8,
                     onProgress = { checked, total, healthy ->
-                        _pingSummary.value = "Проверено $checked из $total · рабочих: $healthy"
+                        _pingSummary.value = "Проверено $checked из $total · рабочих (≤ $limitMs мс): $healthy"
                     }
                 ).sortedWith(
                     compareBy<VpnServer> { it.status == ServerStatus.FAILED }
@@ -819,9 +845,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val healthy = testedRegular.filter { it.status == ServerStatus.HEALTHY }
                 val best = healthy.firstOrNull()?.latencyMs
                 val summary = if (healthy.isNotEmpty()) {
-                    "Рабочих: ${healthy.size} из ${testedRegular.size} · лучший ${best ?: "—"} мс (реальный Xray)"
+                    "Рабочих: ${healthy.size} из ${testedRegular.size} (≤ $limitMs мс) · лучший ${best ?: "—"} мс"
                 } else {
-                    "Проверено ${testedRegular.size} · рабочие серверы не найдены"
+                    "Проверено ${testedRegular.size} · рабочих быстрее $limitMs мс не найдено"
                 }
                 _pingSummary.value = summary
                 DiagnosticLogger.info(LogCategory.PING, summary)

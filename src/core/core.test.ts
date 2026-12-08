@@ -358,10 +358,11 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(manifestContent, /BIND_QUICK_SETTINGS_TILE/);
 
   const keystoreB64Path = path.join(root, 'android-app/app/signing/ekstremistov-release.jks.b64');
-  assert.ok(fs.existsSync(keystoreB64Path), 'Missing persistent signing keystore base64 file');
+  assert.ok(!fs.existsSync(keystoreB64Path), 'Signing keystore must NOT be committed in the repository');
 
   const vpnServiceContent = fs.readFileSync(vpnServicePath, 'utf8');
   assert.match(vpnServiceContent, /ACTION_PAUSE_15M/);
+  assert.match(vpnServiceContent, /ACTION_AUTO_RECONNECT/);
   assert.match(vpnServiceContent, /ACTION_REFRESH_NOTIFICATION/);
   assert.match(vpnServiceContent, /hydrateFromStorage/);
   assert.match(vpnServiceContent, /deprioritizeRussiaInFailover/);
@@ -378,7 +379,11 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /libbyedpi\.so/);
   assert.match(workflowContent, /geoip\.dat/);
   assert.match(workflowContent, /geosite\.dat/);
-  assert.match(workflowContent, /ekstremistov-release\.jks\.b64/);
+  assert.doesNotMatch(workflowContent, /ekstremistov-release\.jks\.b64/);
+  assert.doesNotMatch(workflowContent, /ruflow16amoled/);
+  assert.match(workflowContent, /RUFLOW_KEYSTORE_BASE64/);
+  assert.match(workflowContent, /publish_v220/);
+  assert.match(workflowContent, /gh release create "v2\.2\.0"/);
   assert.match(workflowContent, /ruflowVersionCode/);
   assert.match(workflowContent, /ruflowGithubRepo/);
   assert.match(workflowContent, /gradle assembleRelease --stacktrace/);
@@ -388,6 +393,7 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.doesNotMatch(workflowContent, /-debug\.apk/);
 
   assert.match(gradleContent, /buildConfigField\("String", "GITHUB_REPO"/);
+  assert.match(gradleContent, /"2\.2\.0"/);
   assert.doesNotMatch(gradleContent, /versionNameSuffix = "-debug"/);
   assert.doesNotMatch(gradleContent, /applicationIdSuffix = "\.debug"/);
 
@@ -550,9 +556,11 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /valnesfjord\/tg-ws-proxy-rs/);
   assert.match(workflowContent, /libtg_ws_proxy_jni\.so/);
 
-  // 5. 600-config import/export fix (canonicalEndpointKey instead of host:port:name collapse + direct clipboard import)
+  // 5. 600-config import/export & VLESS/VMess boundary-safe parser (never turns vless:// into ss://!)
   assert.match(subParserContent, /fun canonicalEndpointKey\(rawUri: String\): String/);
-  assert.match(subParserContent, /schemeSplitRegex/);
+  assert.match(subParserContent, /proxySchemeMatchRegex/);
+  assert.match(subParserContent, /fun extractProxyUrisFromLine\(line: String\): List<String>/);
+  assert.doesNotMatch(subParserContent, /schemeSplitRegex/);
   assert.doesNotMatch(subParserContent, /val signature = "\$\{parsed\.protocol\}:\$\{parsed\.host\}:\$\{parsed\.port\}:\$\{parsed\.name\}"/);
   assert.match(viewModelContent, /fun importFromClipboard/);
   assert.match(viewModelContent, /SubscriptionParser\.canonicalEndpointKey/);
@@ -620,4 +628,25 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /ACTION_DEVICE_IDLE_MODE_CHANGED/);
   assert.match(vpnServiceContent, /registerDefaultNetworkCallback/);
   assert.match(vpnServiceContent, /reconcileTileStateFast/);
+
+  // 9. v2.2.0 Offline guard, ping threshold (1500ms default), error auto-reconnect (15m / 20m Battery Saver) & security audit
+  const autoReconnectPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/VpnAutoReconnectScheduler.kt');
+  assert.ok(fs.existsSync(autoReconnectPath), `Missing VpnAutoReconnectScheduler.kt: ${autoReconnectPath}`);
+  const autoReconnectContent = fs.readFileSync(autoReconnectPath, 'utf8');
+
+  assert.match(modelsContent, /val pingMaxResponseMs: Int = 1500/);
+  assert.match(modelsContent, /val autoReconnectOnError: Boolean = true/);
+  assert.match(modelsContent, /val autoReconnectIntervalMinutes: Int = 15/);
+  assert.match(pingerContent, /DEFAULT_PING_MAX_MS = 1500/);
+  assert.match(pingerContent, /suspend fun hasRealInternetConnectivity/);
+  assert.match(pingerContent, /FAST_IN_TUNNEL_TEST_URL/);
+  assert.match(pingerContent, /withTimeoutOrNull/);
+  assert.match(autoReconnectContent, /BATTERY_SAVER_MIN_MINUTES = 20/);
+  assert.match(autoReconnectContent, /AlarmManager/);
+  assert.match(autoReconnectContent, /hasRealInternetConnectivity/);
+  assert.match(manifestContent, /android:allowBackup="false"/);
+  assert.match(manifestContent, /VpnAutoReconnectReceiver/);
+  assert.match(diagContent, /publicKey\|shortId/);
+  assert.match(mainScreenContent, /Макс\. время ответа сервера \(пинг\)/);
+  assert.match(mainScreenContent, /Авто-восстановление после ошибки/);
 });

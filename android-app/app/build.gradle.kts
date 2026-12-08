@@ -14,10 +14,10 @@ android {
         applicationId = "ru.ruflow.v2raytun"
         minSdk = 26
         targetSdk = 36
-        versionCode = (project.findProperty("ruflowVersionCode") as String?)?.toIntOrNull() ?: 161
+        versionCode = (project.findProperty("ruflowVersionCode") as String?)?.toIntOrNull() ?: 162
         versionName = (project.findProperty("ruflowVersionName") as String?)
             ?.takeIf { it.isNotBlank() }
-            ?: "2.1.0"
+            ?: "2.2.0"
 
         val githubRepo = ((project.findProperty("ruflowGithubRepo") as String?) ?: "")
             .trim()
@@ -31,13 +31,24 @@ android {
 
     signingConfigs {
         create("release") {
-            val storeFileProp = project.findProperty("ruflowStoreFile") as String?
+            val storeFileProp = (project.findProperty("ruflowStoreFile") as String?)
+                ?.takeIf { it.isNotBlank() }
+                ?: System.getenv("RUFLOW_STORE_FILE")?.takeIf { it.isNotBlank() }
             if (!storeFileProp.isNullOrBlank()) {
                 storeFile = File(storeFileProp)
                 storeType = "PKCS12"
-                storePassword = (project.findProperty("ruflowStorePassword") as String?) ?: ""
-                keyAlias = (project.findProperty("ruflowKeyAlias") as String?) ?: "ruflow"
-                keyPassword = (project.findProperty("ruflowKeyPassword") as String?) ?: ""
+                storePassword = (project.findProperty("ruflowStorePassword") as String?)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("RUFLOW_STORE_PASSWORD")
+                    ?: ""
+                keyAlias = (project.findProperty("ruflowKeyAlias") as String?)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("RUFLOW_KEY_ALIAS")
+                    ?: "ruflow"
+                keyPassword = (project.findProperty("ruflowKeyPassword") as String?)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("RUFLOW_KEY_PASSWORD")
+                    ?: ""
             }
         }
     }

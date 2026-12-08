@@ -1,0 +1,16 @@
+.gradle/
+build/
+app/build/
+.idea/
+*.iml
+local.properties
+.env
+.env.*
+app/signing/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.b64

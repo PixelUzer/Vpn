@@ -1950,6 +1950,11 @@ private fun WatchdogSettingsTab(
         }
 
         item(key = "watchdog_card") {
+            var pingThresholdInput by remember(settings.pingMaxResponseMs) {
+                mutableStateOf(settings.pingMaxResponseMs.toString())
+            }
+            val pingPresets = listOf(800, 1500, 2500, 4000)
+
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1959,7 +1964,7 @@ private fun WatchdogSettingsTab(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Watchdog автопереключения (Telegram + Google)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(
-                        text = "Проверяет доступность Telegram и Google. При сбое перебирает конфиги до первого рабочего, а если рабочих нет — полностью отключает VPN и отправляет уведомление Android 16.",
+                        text = "Проверяет доступность Telegram и Google. При отсутствии интернета на устройстве перебор серверов сразу останавливается. Если рабочих нет — полностью отключает VPN и отправляет уведомление Android 16.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1985,13 +1990,70 @@ private fun WatchdogSettingsTab(
                         onCheckedChange = { onUpdateSettings(settings.copy(autoDisconnectWhenEmpty = it)) }
                     )
                     HorizontalDivider()
+                    Text(
+                        text = "Макс. время ответа сервера (пинг): ${settings.pingMaxResponseMs} мс",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Сервер считается рабочим и попадает в автосмену, если отвечает быстрее заданного порога (по умолчанию 1500 мс).",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        pingPresets.forEach { ms ->
+                            FilterChip(
+                                selected = settings.pingMaxResponseMs == ms,
+                                onClick = {
+                                    pingThresholdInput = ms.toString()
+                                    onUpdateSettings(settings.copy(pingMaxResponseMs = ms))
+                                },
+                                label = { Text("${ms}мс", fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = pingThresholdInput,
+                            onValueChange = { value ->
+                                pingThresholdInput = value.filter { it.isDigit() }.take(4)
+                            },
+                            label = { Text("Порог пинга (500–5000 мс)", fontSize = 12.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val parsed = pingThresholdInput.toIntOrNull()?.coerceIn(500, 5000)
+                                if (parsed != null) {
+                                    pingThresholdInput = parsed.toString()
+                                    onUpdateSettings(settings.copy(pingMaxResponseMs = parsed))
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("ОК")
+                        }
+                    }
+                    HorizontalDivider()
                     SettingSwitchRow(
                         title = "Серверы в РФ (Москва / Россия) — в конец автосмены",
                         checked = settings.deprioritizeRussiaInFailover,
                         onCheckedChange = { onUpdateSettings(settings.copy(deprioritizeRussiaInFailover = it)) }
                     )
                     Text(
-                        text = "При автопереключении серверы РФ пробуются только как крайний вариант, если зарубежные недоступны. Порядок в основном списке после пинга не меняется. В фоне при выключенном экране Watchdog автоматически замедляется до 2–4 мин для экономии заряда.",
+                        text = "При автопереключении серверы РФ пробуются только как крайний вариант, если зарубежные недоступны. Порядок в основном списке после пинга не меняется. В фоне при выключенном экране Watchdog автоматически замедляется до 5–8 мин для экономии заряда.",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2001,6 +2063,99 @@ private fun WatchdogSettingsTab(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Проверить переключение на следующий сервер")
+                    }
+                }
+            }
+        }
+
+        item(key = "auto_reconnect_card") {
+            var reconnectMinutesInput by remember(settings.autoReconnectIntervalMinutes) {
+                mutableStateOf(settings.autoReconnectIntervalMinutes.toString())
+            }
+            val reconnectPresets = listOf(5, 10, 15, 20, 30)
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (settings.autoReconnectOnError) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Авто-восстановление после ошибки",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    SettingSwitchRow(
+                        title = "Автоматически включать VPN после сбоя",
+                        checked = settings.autoReconnectOnError,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings(settings.copy(autoReconnectOnError = enabled))
+                        }
+                    )
+                    Text(
+                        text = "Если VPN отключился по ошибке (а не вручную), раз в указанное время приложение проверит наличие интернета и попытается найти рабочий сервер. Если сети нет — поиск даже не запускается.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (settings.autoReconnectOnError) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            reconnectPresets.forEach { mins ->
+                                FilterChip(
+                                    selected = settings.autoReconnectIntervalMinutes == mins,
+                                    onClick = {
+                                        reconnectMinutesInput = mins.toString()
+                                        onUpdateSettings(settings.copy(autoReconnectIntervalMinutes = mins))
+                                    },
+                                    label = { Text("${mins}м", fontSize = 12.sp, maxLines = 1) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = reconnectMinutesInput,
+                                onValueChange = { value ->
+                                    reconnectMinutesInput = value.filter { it.isDigit() }.take(3)
+                                },
+                                label = { Text("Интервал (5–120 мин)", fontSize = 12.sp) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    val parsed = reconnectMinutesInput.toIntOrNull()?.coerceIn(5, 120)
+                                    if (parsed != null) {
+                                        reconnectMinutesInput = parsed.toString()
+                                        onUpdateSettings(settings.copy(autoReconnectIntervalMinutes = parsed))
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("ОК")
+                            }
+                        }
+                        Text(
+                            text = "По умолчанию: каждые 15 мин. При активном режиме энергосбережения Android интервал автоматически увеличивается минимум до 20 мин.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

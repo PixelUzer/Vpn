@@ -208,10 +208,10 @@ export const ExportView: React.FC<ExportViewProps> = ({
           </div>
           <div className="space-y-1">
             <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 amoled:text-zinc-100">
-              3. Скачайте Release APK из Artifacts
+              3. Разовый релиз v2.2.0 и Artifacts
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 amoled:text-zinc-400 leading-relaxed">
-              Заберите <span className="font-mono">ekstremistov-net-android16.apk</span> из <strong>Actions → Artifacts</strong> (автопубликация релизов отключена). Если выложите APK в <strong>Releases</strong> вручную, кнопка <strong>«Проверить обновления»</strong> в Настройках скачает и установит его сама.
+              При первой сборке <span className="font-mono">v2.2.0</span> автоматически опубликуется в <strong>GitHub Releases</strong> (только один раз), а все следующие сборки будут сохраняться в <strong>Actions → Artifacts</strong>. Ключ подписи задаётся через <strong>GitHub Secrets</strong>.
             </p>
           </div>
         </div>

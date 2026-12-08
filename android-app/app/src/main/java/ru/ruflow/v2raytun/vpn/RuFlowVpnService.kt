@@ -21,8 +21,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -306,6 +309,7 @@ class RuFlowVpnService : VpnService() {
         const val ACTION_STOP = "ru.ruflow.v2raytun.ACTION_STOP"
         const val ACTION_PAUSE_15M = "ru.ruflow.v2raytun.ACTION_PAUSE_15M"
         const val ACTION_SWITCH_NEXT = "ru.ruflow.v2raytun.ACTION_SWITCH_NEXT"
+        const val ACTION_AUTO_RECONNECT = "ru.ruflow.v2raytun.ACTION_AUTO_RECONNECT"
         const val ACTION_REFRESH_NOTIFICATION = "ru.ruflow.v2raytun.ACTION_REFRESH_NOTIFICATION"
 
         private const val CHANNEL_STATUS = "ruflow_vpn_status"
@@ -414,11 +418,13 @@ class RuFlowVpnService : VpnService() {
         when (action) {
             ACTION_STOP -> {
                 bootStartJob?.cancel()
+                VpnAutoReconnectScheduler.cancel(this)
                 stopVpnInternal("VPN отключён пользователем.", isOutageCutoff = false)
                 return START_NOT_STICKY
             }
             ACTION_PAUSE_15M -> {
                 bootStartJob?.cancel()
+                VpnAutoReconnectScheduler.cancel(this)
                 pauseVpnForConfiguredDuration()
                 return START_STICKY
             }
@@ -434,9 +440,41 @@ class RuFlowVpnService : VpnService() {
                 }
                 return START_STICKY
             }
+            ACTION_AUTO_RECONNECT -> {
+                cancelPauseTimer()
+                bootStartJob?.cancel()
+                VpnAutoReconnectScheduler.cancel(this)
+                failedIdsInSession.clear()
+
+                val settings = VpnRuntimeState.watchdogSettings
+                if (!settings.autoReconnectOnError) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING, this)
+                startForegroundCompat(
+                    buildStatusNotification(
+                        title = "Экстремистов.net · Авто-восстановление...",
+                        text = "Проверяю интернет и ищу рабочий сервер"
+                    )
+                )
+                bootStartJob = serviceScope.launch {
+                    if (!ServerPinger.hasRealInternetConnectivity(this@RuFlowVpnService, forceFresh = true)) {
+                        stopVpnInternal(
+                            "Авто-восстановление: на устройстве нет рабочего интернета.",
+                            isOutageCutoff = true
+                        )
+                        return@launch
+                    }
+                    attemptFailoverSwitch("Авто-восстановление после ошибки")
+                }
+                return START_NOT_STICKY
+            }
             else -> {
                 cancelPauseTimer()
                 bootStartJob?.cancel()
+                VpnAutoReconnectScheduler.cancel(this)
                 failedIdsInSession.clear()
                 VpnRuntimeState.setCutoffMessage(null)
 
@@ -857,6 +895,24 @@ class RuFlowVpnService : VpnService() {
                         )
                     }
                 } else {
+                    // Before blaming the VPN server or scanning 600 servers, verify device internet is actually alive!
+                    if (!ServerPinger.hasRealInternetConnectivity(this@RuFlowVpnService, forceFresh = true)) {
+                        consecutiveFailures = 0
+                        if (!loggedOfflineWait) {
+                            DiagnosticLogger.warn(
+                                LogCategory.WATCHDOG,
+                                "На устройстве пропал интернет (мобильная сеть или Wi-Fi без доступа) — поиск других серверов приостановлен."
+                            )
+                            VpnRuntimeState.addLog(
+                                "warning",
+                                "Интернет на устройстве не работает — Watchdog ждёт восстановления сети без перебора серверов."
+                            )
+                            loggedOfflineWait = true
+                        }
+                        sleepOrWakeWatchdog(if (screenOn) 45_000L else 300_000L)
+                        continue
+                    }
+
                     consecutiveFailures++
                     if (active.protocol == VpnProtocol.BYEDPI) {
                         DiagnosticLogger.warn(
@@ -900,17 +956,26 @@ class RuFlowVpnService : VpnService() {
 
     private suspend fun attemptFailoverSwitch(reason: String) {
         VpnRuntimeState.hydrateFromStorage(this)
-        VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING)
-        QuickSettingsTileUpdater.requestUpdateAll(this)
+        VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING, this)
         val settings = VpnRuntimeState.watchdogSettings
+
+        // Hard offline guard: NEVER loop through 600 servers when mobile data is dead or Wi-Fi has no internet!
+        if (!ServerPinger.hasRealInternetConnectivity(this, forceFresh = true)) {
+            val offlineCutoff = "На телефоне отключён или не работает интернет — поиск серверов остановлен."
+            DiagnosticLogger.warn(LogCategory.WATCHDOG, offlineCutoff)
+            stopVpnInternal(offlineCutoff, isOutageCutoff = true)
+            return
+        }
+
         val deprioritizeRu = settings.deprioritizeRussiaInFailover
+        val pingLimitMs = settings.pingMaxResponseMs.coerceIn(500, 5000)
         VpnRuntimeState.addLog(
             "warning",
-            "$reason — ищу рабочий конфиг через Xray" +
-                if (deprioritizeRu) " (серверы РФ в конце очереди)..." else "..."
+            "$reason — ищу рабочий конфиг (порог пинга ≤ $pingLimitMs мс" +
+                if (deprioritizeRu) ", серверы РФ в конце)..." else ")..."
         )
 
-        // Phase 1: Try ONLY regular VPN servers first (NEVER emergency engines while any regular VPN server might work)
+        // Phase 1: Try regular VPN servers first in parallel batches of 4 (never emergency engines while VPN works)
         val rawCandidates = VpnRuntimeState.serverPool
             .filter {
                 !VpnRuntimeState.isEmergencyProtocol(it.protocol) &&
@@ -929,22 +994,49 @@ class RuFlowVpnService : VpnService() {
             rawCandidates.sortedBy { it.latencyMs ?: Int.MAX_VALUE }
         }
 
-        for (candidate in candidates) {
-            val (tested, _) = ServerPinger.pingSingleServerReal(this, candidate)
-            if (tested.status == ServerStatus.HEALTHY) {
-                val ruNote = if (deprioritizeRu && RuBypassEngine.isRussiaServer(tested)) {
+        val batches = candidates.chunked(4)
+        for ((batchIdx, batch) in batches.withIndex()) {
+            // Re-verify real internet connectivity periodically so a sudden mobile outage aborts immediately
+            if (batchIdx > 0 && batchIdx % 2 == 0) {
+                if (!ServerPinger.hasRealInternetConnectivity(this, forceFresh = true)) {
+                    val offlineCutoff = "Интернет на устройстве пропал во время поиска — перебор серверов остановлен."
+                    DiagnosticLogger.warn(LogCategory.WATCHDOG, offlineCutoff)
+                    stopVpnInternal(offlineCutoff, isOutageCutoff = true)
+                    return
+                }
+            }
+
+            val batchResults = coroutineScope {
+                batch.map { candidate ->
+                    async(Dispatchers.IO) {
+                        ServerPinger.pingSingleServerReal(
+                            context = this@RuFlowVpnService,
+                            server = candidate,
+                            maxResponseMs = pingLimitMs,
+                            skipConnectivityProbe = true
+                        ).first
+                    }
+                }.awaitAll()
+            }
+
+            val bestHealthy = batchResults
+                .filter { it.status == ServerStatus.HEALTHY }
+                .minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
+
+            if (bestHealthy != null) {
+                val ruNote = if (deprioritizeRu && RuBypassEngine.isRussiaServer(bestHealthy)) {
                     " [резервный РФ]"
                 } else {
                     ""
                 }
                 VpnRuntimeState.addLog(
                     "success",
-                    "Автопереключение на рабочий сервер «${tested.name}»$ruNote (${tested.latencyMs} мс)."
+                    "Автопереключение на рабочий сервер «${bestHealthy.name}»$ruNote (${bestHealthy.latencyMs} мс)."
                 )
-                startTunnelForServer(tested)
+                startTunnelForServer(bestHealthy)
                 return
             } else {
-                failedIdsInSession.add(candidate.id)
+                batchResults.forEach { failedIdsInSession.add(it.id) }
             }
         }
 
@@ -1109,11 +1201,24 @@ class RuFlowVpnService : VpnService() {
         vpnInterface = null
 
         if (isOutageCutoff) {
+            val settings = VpnRuntimeState.watchdogSettings
+            val scheduledMins = if (settings.autoReconnectOnError && VpnRuntimeState.serverPool.isNotEmpty()) {
+                VpnAutoReconnectScheduler.scheduleAfterError(this, settings)
+            } else {
+                VpnAutoReconnectScheduler.cancel(this)
+                null
+            }
+            val finalMessage = if (scheduledMins != null) {
+                "$message Авто-восстановление через $scheduledMins мин (если появится интернет)."
+            } else {
+                message
+            }
             VpnRuntimeState.setConnectionState(ConnectionState.FAILED_CUTOFF, this)
-            VpnRuntimeState.setCutoffMessage(message)
-            VpnRuntimeState.addLog("error", message)
-            postCutoffNotification(message)
+            VpnRuntimeState.setCutoffMessage(finalMessage)
+            VpnRuntimeState.addLog("error", finalMessage)
+            postCutoffNotification(finalMessage)
         } else {
+            VpnAutoReconnectScheduler.cancel(this)
             VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
             VpnRuntimeState.addLog("info", message)
         }

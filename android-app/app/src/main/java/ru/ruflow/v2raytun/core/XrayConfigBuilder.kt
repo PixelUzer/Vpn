@@ -351,8 +351,25 @@ object XrayConfigBuilder {
             return null
         }
         val proxyOutbound = runCatching { buildProxyOutbound(server, useLocalByeDpiSocks = false) }.getOrNull() ?: return null
+        val hostIsIp = isIpAddress(server.host)
         return JSONObject().apply {
             put("log", JSONObject().put("loglevel", "none"))
+            if (!hostIsIp && server.host.isNotBlank()) {
+                put(
+                    "dns",
+                    JSONObject().apply {
+                        put("queryStrategy", "UseIPv4")
+                        put(
+                            "servers",
+                            JSONArray().apply {
+                                put("localhost")
+                                put("77.88.8.8")
+                                put("1.1.1.1")
+                            }
+                        )
+                    }
+                )
+            }
             put(
                 "outbounds",
                 JSONArray().apply {
@@ -486,9 +503,42 @@ object XrayConfigBuilder {
     }
 
     private fun buildVmessOutbound(server: VpnServer): JSONObject {
-        val b64 = server.rawUri.substringAfter("://").trim()
-        val decoded = decodeBase64Safe(b64) ?: "{}"
-        val obj = runCatching { JSONObject(decoded) }.getOrDefault(JSONObject())
+        val rawBody = server.rawUri.substringAfter("://").substringBefore("#").trim()
+        val decoded = decodeBase64Safe(rawBody)
+        val isJsonVmess = decoded != null && decoded.trimStart().startsWith("{")
+        if (!isJsonVmess) {
+            val (userId, query) = extractUserInfoAndQuery(server.rawUri)
+            return JSONObject().apply {
+                put("tag", "proxy")
+                put("protocol", "vmess")
+                put(
+                    "settings",
+                    JSONObject().put(
+                        "vnext",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("address", server.host)
+                                put("port", server.port)
+                                put(
+                                    "users",
+                                    JSONArray().put(
+                                        JSONObject().apply {
+                                            put("id", userId)
+                                            put("alterId", 0)
+                                            put("security", query["encryption"]?.ifBlank { "auto" } ?: "auto")
+                                            put("level", 8)
+                                        }
+                                    )
+                                )
+                            }
+                        )
+                    )
+                )
+                put("streamSettings", buildStreamSettings(query, server.host))
+            }
+        }
+
+        val obj = runCatching { JSONObject(decoded!!) }.getOrDefault(JSONObject())
 
         val query = HashMap<String, String>()
         query["type"] = obj.optString("net", "tcp").ifBlank { "tcp" }

@@ -240,8 +240,24 @@ async function startServer() {
         return;
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
+      const isBlockedSecretFile = (name: string) => {
+        const lower = name.toLowerCase();
+        return (
+          lower === 'local.properties' ||
+          lower.startsWith('.env') ||
+          lower.endsWith('.jks') ||
+          lower.endsWith('.keystore') ||
+          lower.endsWith('.p12') ||
+          lower.endsWith('.pfx') ||
+          lower.endsWith('.pem') ||
+          lower.endsWith('.key') ||
+          lower.endsWith('.b64')
+        );
+      };
+
       for (const entry of entries) {
-        if (entry.name === 'build' || entry.name === '.gradle' || entry.name === '.idea') continue;
+        if (entry.name === 'build' || entry.name === '.gradle' || entry.name === '.idea' || entry.name === 'signing') continue;
+        if (entry.isFile() && isBlockedSecretFile(entry.name)) continue;
         const childRel = `${relDir}/${entry.name}`;
         if (entry.isDirectory()) {
           await walkDir(childRel);

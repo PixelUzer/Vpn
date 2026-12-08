@@ -39,8 +39,10 @@ object SubscriptionParser {
     private const val NEW_BYEDPI_DEFAULT_ARGS =
         "-s1 -q1 -Y -Ar -s5 -o1+s -At -f-1 -r1+s -As -s1 -o1+s -An"
 
-    private val schemeSplitRegex =
-        Regex("(?i)(?=(?:vless|vmess|trojan|ss|ssr|hysteria2|hy2|awg|wireguard|tuic)://)")
+    // Match proxy schemes ONLY on strict non-identifier left boundaries so "vless://" and "vmess://"
+    // NEVER match "ss://" inside "vle"+"ss://" or "vme"+"ss://"!
+    private val proxySchemeMatchRegex =
+        Regex("(?i)(?<![a-z0-9+._-])(?:vless|vmess|trojan|hysteria2|hy2|ssr|ss|awg|amneziawg|wireguard|tuic)://")
 
     suspend fun fetchSubscriptionUrl(rawUrl: String): Result<SubscriptionFetchResult> = withContext(Dispatchers.IO) {
         runCatching {
@@ -48,7 +50,8 @@ object SubscriptionParser {
             require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                 "Укажите ссылку, начинающуюся с http:// или https://"
             }
-            DiagnosticLogger.info(LogCategory.IMPORT, "Загрузка подписки по URL: ${trimmed.take(72)}...")
+            val safeHostForLog = runCatching { URL(trimmed).host }.getOrNull().orEmpty().ifBlank { "subscription" }
+            DiagnosticLogger.info(LogCategory.IMPORT, "Загрузка подписки с $safeHostForLog (токен скрыт)")
             val conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = true
@@ -214,31 +217,21 @@ object SubscriptionParser {
             trimmed
         }
 
-        // Extract every proxy URI token even if multiple URIs were pasted on a single line or wrapped in Base64 chunks
+        // Extract every proxy URI token safely without splitting inside vless://, vmess://, or #fragments
         val candidateTokens = ArrayList<String>()
         for (rawLine in decodedText.lineSequence()) {
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
             if (containsKnownScheme(line)) {
-                val splitPieces = line.split(schemeSplitRegex)
-                for (piece in splitPieces) {
-                    val clean = piece.trim()
-                    if (clean.isNotEmpty() && containsKnownScheme(clean)) {
-                        candidateTokens.add(clean)
-                    }
-                }
+                candidateTokens.addAll(extractProxyUrisFromLine(line))
             } else {
                 // Might be an inline Base64 line inside a mixed payload
                 val subDecoded = decodeBase64Safe(line)
                 if (subDecoded != null && containsKnownScheme(subDecoded)) {
                     for (subLine in subDecoded.lineSequence()) {
-                        val pieces = subLine.trim().split(schemeSplitRegex)
-                        for (p in pieces) {
-                            val clean = p.trim()
-                            if (clean.isNotEmpty() && containsKnownScheme(clean)) {
-                                candidateTokens.add(clean)
-                            }
-                        }
+                        val cleanSub = subLine.trim()
+                        if (cleanSub.isEmpty() || cleanSub.startsWith("#") || cleanSub.startsWith("//")) continue
+                        candidateTokens.addAll(extractProxyUrisFromLine(cleanSub))
                     }
                 }
             }
@@ -269,19 +262,45 @@ object SubscriptionParser {
         return result
     }
 
-    private fun containsKnownScheme(text: String): Boolean {
-        val lower = text.lowercase()
-        return lower.contains("vless://") ||
-            lower.contains("vmess://") ||
-            lower.contains("trojan://") ||
-            lower.contains("ss://") ||
-            lower.contains("ssr://") ||
-            lower.contains("hysteria2://") ||
-            lower.contains("hy2://") ||
-            lower.contains("awg://") ||
-            lower.contains("wireguard://") ||
-            lower.contains("tuic://")
+    /**
+     * Extracts one or more proxy URIs from a single line without EVER corrupting `vless://` / `vmess://`
+     * into `ss://` or slicing inside `#remark` fragments.
+     */
+    internal fun extractProxyUrisFromLine(line: String): List<String> {
+        val matches = proxySchemeMatchRegex.findAll(line).toList()
+        if (matches.isEmpty()) return emptyList()
+        if (matches.size == 1) {
+            val token = line.substring(matches[0].range.first).trim()
+            return if (token.isNotEmpty()) listOf(token) else emptyList()
+        }
+
+        // Only split on subsequent scheme matches that start a real new URI (preceded by whitespace
+        // or comma/semicolon separator), never inside query params or remarks of the current URI.
+        val validStarts = ArrayList<Int>(matches.size)
+        validStarts.add(matches[0].range.first)
+        for (i in 1 until matches.size) {
+            val startIdx = matches[i].range.first
+            val prevChar = line.getOrNull(startIdx - 1)
+            val separated = prevChar == null || prevChar.isWhitespace() || prevChar == ',' || prevChar == ';'
+            if (separated) {
+                validStarts.add(startIdx)
+            }
+        }
+
+        val tokens = ArrayList<String>(validStarts.size)
+        for (i in validStarts.indices) {
+            val start = validStarts[i]
+            val end = if (i + 1 < validStarts.size) validStarts[i + 1] else line.length
+            val token = line.substring(start, end).trim().trimEnd(',', ';')
+            if (token.isNotEmpty()) {
+                tokens.add(token)
+            }
+        }
+        return tokens
     }
+
+    private fun containsKnownScheme(text: String): Boolean =
+        proxySchemeMatchRegex.containsMatchIn(text)
 
     private fun decodeBase64Safe(input: String): String? {
         return runCatching {
@@ -304,7 +323,7 @@ object SubscriptionParser {
             lower.startsWith("ss://") || lower.startsWith("ssr://") -> parseShadowsocks(cleanUri, subName, groupId, seq)
             lower.startsWith("hysteria2://") || lower.startsWith("hy2://") || lower.startsWith("tuic://") ->
                 parseGenericUri(cleanUri, VpnProtocol.HYSTERIA2, 443, subName, groupId, seq)
-            lower.startsWith("awg://") || lower.startsWith("wireguard://") ->
+            lower.startsWith("awg://") || lower.startsWith("amneziawg://") || lower.startsWith("wireguard://") ->
                 parseGenericUri(cleanUri, VpnProtocol.AMNEZIA_WG, 51820, subName, groupId, seq)
             else -> null
         }
@@ -625,7 +644,10 @@ object SubscriptionParser {
                 put("intervalSec", settings.intervalSec)
                 put("failureThreshold", settings.failureThreshold)
                 put("timeoutMs", settings.timeoutMs)
+                put("pingMaxResponseMs", settings.pingMaxResponseMs.coerceIn(500, 5000))
                 put("autoDisconnectWhenEmpty", settings.autoDisconnectWhenEmpty)
+                put("autoReconnectOnError", settings.autoReconnectOnError)
+                put("autoReconnectIntervalMinutes", settings.autoReconnectIntervalMinutes.coerceIn(5, 120))
                 put("deprioritizeRussiaInFailover", settings.deprioritizeRussiaInFailover)
                 put("pauseDurationMinutes", settings.pauseDurationMinutes.coerceIn(1, 720))
                 put("experimentalFeaturesEnabled", settings.experimentalFeaturesEnabled)
@@ -670,7 +692,10 @@ object SubscriptionParser {
                 intervalSec = obj.optInt("intervalSec", 30).coerceIn(10, 300),
                 failureThreshold = obj.optInt("failureThreshold", 2).coerceIn(1, 10),
                 timeoutMs = obj.optInt("timeoutMs", 2500).coerceIn(500, 15000),
+                pingMaxResponseMs = obj.optInt("pingMaxResponseMs", 1500).coerceIn(500, 5000),
                 autoDisconnectWhenEmpty = obj.optBoolean("autoDisconnectWhenEmpty", true),
+                autoReconnectOnError = obj.optBoolean("autoReconnectOnError", true),
+                autoReconnectIntervalMinutes = obj.optInt("autoReconnectIntervalMinutes", 15).coerceIn(5, 120),
                 deprioritizeRussiaInFailover = obj.optBoolean("deprioritizeRussiaInFailover", true),
                 pauseDurationMinutes = obj.optInt("pauseDurationMinutes", 15).coerceIn(1, 720),
                 experimentalFeaturesEnabled = obj.optBoolean("experimentalFeaturesEnabled", false),

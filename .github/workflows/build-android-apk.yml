@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -21,6 +21,23 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check one-time v2.2.0 GitHub Release gate
+        id: release_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if gh release view "v2.2.0" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "publish_v220=false" >> "$GITHUB_OUTPUT"
+              echo "Release v2.2.0 already exists — building Release APK to Actions Artifacts only."
+            else
+              echo "publish_v220=true" >> "$GITHUB_OUTPUT"
+              echo "Release v2.2.0 not published yet — will publish v2.2.0 to GitHub Releases once."
+            fi
+          else
+            echo "publish_v220=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -90,7 +107,6 @@ jobs:
           fi
 
           ls -lh android-app/app/src/main/jniLibs/*/libbyedpi.so 2>/dev/null || true
-          nm -D android-app/app/src/main/jniLibs/arm64-v8a/libbyedpi.so 2>/dev/null | grep -i "ByeDpiProxy" || true
 
       - name: Download native TG WS Proxy library (valnesfjord/tg-ws-proxy-rs)
         run: |
@@ -135,7 +151,7 @@ jobs:
           gradle-version: '8.11.1'
           validate-wrappers: false
 
-      - name: Prepare Android release signing keystore
+      - name: Prepare Android release signing keystore (GitHub Secrets only)
         id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.RUFLOW_KEYSTORE_BASE64 }}
@@ -144,44 +160,42 @@ jobs:
           KEY_PASSWORD: ${{ secrets.RUFLOW_KEY_PASSWORD }}
         run: |
           KEYSTORE_PATH="${{ runner.temp }}/ruflow-release.jks"
-          REPO_KEYSTORE_B64="android-app/app/signing/ekstremistov-release.jks.b64"
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "Using persistent release signing keystore from GitHub Secrets."
             echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
             STORE_PASS="$KEYSTORE_PASSWORD"
             ALIAS="${KEY_ALIAS:-ruflow}"
             KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
-          elif [ -f "$REPO_KEYSTORE_B64" ]; then
-            # Persistent signing certificate so every future APK installs directly over the previous version without uninstalling
-            base64 --decode "$REPO_KEYSTORE_B64" > "$KEYSTORE_PATH"
-            STORE_PASS="ruflow16amoled"
-            ALIAS="ruflow"
-            KEY_PASS="ruflow16amoled"
           else
-            keytool -genkeypair -v \
+            echo "NOTE: RUFLOW_KEYSTORE_BASE64 / RUFLOW_KEYSTORE_PASSWORD not set in GitHub Secrets — generating ephemeral per-build signing key."
+            EPHEMERAL_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::$EPHEMERAL_PASS"
+            keytool -genkeypair -noprompt \
               -keystore "$KEYSTORE_PATH" \
               -storetype PKCS12 \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
               -alias ruflow \
-              -storepass ruflow16amoled \
-              -keypass ruflow16amoled \
+              -storepass "$EPHEMERAL_PASS" \
+              -keypass "$EPHEMERAL_PASS" \
               -dname "CN=Ekstremistov.net, OU=Android16, O=EkstremistovNet, L=Moscow, C=RU"
-            STORE_PASS="ruflow16amoled"
+            STORE_PASS="$EPHEMERAL_PASS"
             ALIAS="ruflow"
-            KEY_PASS="ruflow16amoled"
+            KEY_PASS="$EPHEMERAL_PASS"
           fi
-          keytool -list -keystore "$KEYSTORE_PATH" -storetype PKCS12 -storepass "$STORE_PASS" | head -n 10
           VERSION_CODE=$((160 + ${{ github.run_number }}))
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [ "${{ steps.release_gate.outputs.publish_v220 }}" = "true" ]; then
+            VERSION_NAME="2.2.0"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
-            VERSION_NAME="2.1.${{ github.run_number }}"
+            VERSION_NAME="2.2.${{ github.run_number }}"
           fi
-          echo "store_file=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
-          echo "store_password=$STORE_PASS" >> "$GITHUB_OUTPUT"
-          echo "key_alias=$ALIAS" >> "$GITHUB_OUTPUT"
-          echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
+          echo "RUFLOW_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "RUFLOW_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "RUFLOW_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "RUFLOW_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
@@ -191,11 +205,7 @@ jobs:
           gradle assembleRelease --stacktrace \
             -PruflowVersionCode="${{ steps.keystore.outputs.version_code }}" \
             -PruflowVersionName="${{ steps.keystore.outputs.version_name }}" \
-            -PruflowGithubRepo="${{ github.repository }}" \
-            -PruflowStoreFile="${{ steps.keystore.outputs.store_file }}" \
-            -PruflowStorePassword="${{ steps.keystore.outputs.store_password }}" \
-            -PruflowKeyAlias="${{ steps.keystore.outputs.key_alias }}" \
-            -PruflowKeyPassword="${{ steps.keystore.outputs.key_password }}"
+            -PruflowGithubRepo="${{ github.repository }}"
 
       - name: Prepare Release APK artifact
         run: |
@@ -210,3 +220,14 @@ jobs:
           path: dist-apk/ekstremistov-net-android16.apk
           retention-days: 30
 
+      - name: Publish one-time Release v2.2.0 to GitHub Releases
+        if: steps.release_gate.outputs.publish_v220 == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v2.2.0" \
+            "dist-apk/ekstremistov-net-android16.apk" \
+            --repo "${{ github.repository }}" \
+            --title "Экстремистов.net v2.2.0 (Android 16 Release)" \
+            --notes "Релизная сборка v2.2.0: исправлен импорт/экспорт VLESS и VMess без подмены протоколов, добавлена защита от бесконечного поиска без интернета, авто-восстановление после ошибки (15 мин / 20 мин в энергосбережении), настраиваемый порог пинга (1500 мс по умолчанию) и аудит безопасности." \
+            --latest
