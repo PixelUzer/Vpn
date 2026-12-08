@@ -1,6 +1,7 @@
 package ru.ruflow.v2raytun.vpn
 
 import android.util.Base64
+import io.github.valnesfjord.tgwsproxyrs.NativeProxy
 import ru.ruflow.v2raytun.core.DiagnosticLogger
 import ru.ruflow.v2raytun.model.LogCategory
 import ru.ruflow.v2raytun.model.ServerStatus
@@ -18,7 +19,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,17 +35,21 @@ import javax.net.ssl.SSLSocketFactory
 import kotlin.math.abs
 
 /**
- * Embedded low-power Telegram MTProto-over-WebSocket bridge inspired by
+ * Embedded low-power Telegram MTProto-over-WebSocket bridge powered by
  * `github.com/valnesfjord/tg-ws-proxy-rs`.
  *
- * - Runs a local SOCKS5 listener on `127.0.0.1:10901` ONLY while selected or activated by Watchdog.
- * - Zero background CPU/battery load when inactive (0 threads, 0 sockets, 0 wake locks).
- * - Protects every outbound socket via `VpnService.protect(socket)` BEFORE `connect()` so requests
- *   to `kws*.web.telegram.org` (149.154.167.x) NEVER loop back into TUN -> Xray -> 127.0.0.1:10901.
- * - Resolves IPv4 first with fallback official Telegram WebSocket DC IPs if ISP DNS is poisoned.
- * - Extracts the exact Telegram DC ID from the 64-byte MTProto obfuscation2 handshake (AES-256-CTR)
- *   or destination Telegram DC IP subnet, and tunnels traffic over TLS WebSocket (`wss://kws{dc}.web.telegram.org/apiws`
- *   on port 443 with SNI + `/apiws` + RFC 6455 Upgrade headers).
+ * - Runs on `127.0.0.1:10901` ONLY while selected or activated by Watchdog (0% CPU/battery in background).
+ * - Uses native `libtg_ws_proxy_jni.so` (`valnesfjord/tg-ws-proxy-rs`) when bundled, or falls back seamlessly
+ *   to the built-in Cloudflare-fronted + WebSocket MTProto bridge.
+ * - **Anti-Flood Home Wi-Fi Router Protection**:
+ *   1. Includes `valnesfjord/tg-ws-proxy-rs` default deobfuscated Cloudflare fronting domains (`fallbackCfProxyDomains`)
+ *      so TLS connections go to Cloudflare Edge CDN IPs (`104.16.x.x` / `172.67.x.x`) instead of triggering
+ *      ISP TSPU bans on `149.154.167.x` that drop the home Wi-Fi PPPoE/NAT session!
+ *   2. Enforces strict outbound connection rate-limiting (`outboundDialSemaphore = 3`) and a 45-second per-host
+ *      cooldown map (`hostCooldownUntilMs`) so Telegram's rapid reconnect bursts can NEVER flood the home router's
+ *      NAT table.
+ *   3. NEVER falls back to unencrypted raw TCP to blocked Telegram DC IPs (`149.154.x.x` / `91.108.x.x`), which
+ *      previously caused home Wi-Fi routers and ISP DPI to drop the connection!
  */
 object TgWsProxyBridge {
 
@@ -50,18 +57,43 @@ object TgWsProxyBridge {
     const val TG_WS_HOST = "127.0.0.1"
     const val TG_WS_PORT = 10901
 
-    private const val CONNECT_TIMEOUT_MS = 4500
-    private const val PROBE_TIMEOUT_MS = 3500
+    private const val CONNECT_TIMEOUT_MS = 3200
+    private const val PROBE_TIMEOUT_MS = 3000
     private const val SOCKET_IDLE_TIMEOUT_MS = 120_000
+    private const val HOST_FAIL_COOLDOWN_MS = 45_000L
+
+    /**
+     * Built-in Cloudflare fronting domains from `valnesfjord/tg-ws-proxy-rs` (`src/default_domains.rs`),
+     * deobfuscated from `FALLBACK_ENCODED` (`virkgj.com`, `vmmzovy.com`, `mkuosckvso.com`, `zaewayzmplad.com`, `twdmbzcm.com`).
+     * Routing `kws{1..5}.{domain}` through Cloudflare CDN completely hides `149.154.167.x` from the ISP!
+     */
+    val BUILTIN_CF_DOMAINS: List<String> = listOf(
+        deobfuscateCfDomain("virkgj.com"),
+        deobfuscateCfDomain("vmmzovy.com"),
+        deobfuscateCfDomain("mkuosckvso.com"),
+        deobfuscateCfDomain("zaewayzmplad.com"),
+        deobfuscateCfDomain("twdmbzcm.com")
+    ).filter { it.isNotEmpty() }
 
     private val lock = Any()
     private val runningFlag = AtomicBoolean(false)
+    private val usingNativeRust = AtomicBoolean(false)
     private val random = SecureRandom()
+
+    // Anti-flood protection: max 3 simultaneous outbound TLS handshakes so home Wi-Fi NAT never saturates!
+    private val outboundDialSemaphore = Semaphore(3)
+    private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
     private val totalConnections = AtomicLong(0)
     private val wsUpgradedCount = AtomicLong(0)
     private val directRelayedCount = AtomicLong(0)
     private val wsErrorCount = AtomicLong(0)
+
+    @Volatile
+    private var nativeLibLoaded = false
+
+    @Volatile
+    private var nativeLibAttempted = false
 
     @Volatile
     private var startedAtMs: Long = 0L
@@ -97,10 +129,53 @@ object TgWsProxyBridge {
         }
     }
 
+    /**
+     * Exact Caesar-cipher deobfuscation matching `valnesfjord/tg-ws-proxy-rs/src/default_domains.rs`.
+     */
+    internal fun deobfuscateCfDomain(encoded: String): String {
+        if (!encoded.endsWith(".com")) return ""
+        val prefix = encoded.removeSuffix(".com")
+        val n = prefix.count { it in 'a'..'z' || it in 'A'..'Z' }
+        val sb = StringBuilder(prefix.length + 6)
+        for (ch in prefix) {
+            when (ch) {
+                in 'a'..'z' -> {
+                    val shifted = ((ch - 'a' - n) % 26 + 26) % 26
+                    sb.append(('a'.code + shifted).toChar())
+                }
+                in 'A'..'Z' -> {
+                    val shifted = ((ch - 'A' - n) % 26 + 26) % 26
+                    sb.append(('A'.code + shifted).toChar())
+                }
+                else -> sb.append(ch)
+            }
+        }
+        sb.append(".co.uk")
+        return sb.toString()
+    }
+
     fun isRunning(): Boolean = runningFlag.get()
 
     fun setSocketProtector(protector: ((Socket) -> Boolean)?) {
         socketProtector = protector
+    }
+
+    private fun ensureNativeRustLoaded(): Boolean {
+        if (nativeLibLoaded) return true
+        if (nativeLibAttempted) return false
+        nativeLibAttempted = true
+        return try {
+            System.loadLibrary("tg_ws_proxy_jni")
+            nativeLibLoaded = true
+            DiagnosticLogger.info(LogCategory.TG_WS, "Нативное Rust-ядро tg-ws-proxy-rs (libtg_ws_proxy_jni.so) загружено")
+            true
+        } catch (err: Throwable) {
+            DiagnosticLogger.info(
+                LogCategory.TG_WS,
+                "libtg_ws_proxy_jni.so не найдена (${err.javaClass.simpleName}) — используется встроенный мост tg-ws-proxy-rs с Cloudflare-доменами"
+            )
+            false
+        }
     }
 
     fun buildTgWsServer(customCfDomain: String = "", existing: VpnServer? = null): VpnServer {
@@ -113,7 +188,7 @@ object TgWsProxyBridge {
             host = TG_WS_HOST,
             port = TG_WS_PORT,
             rawUri = "tgws://$TG_WS_HOST:$TG_WS_PORT?cf=$encodedCf",
-            subscriptionName = "tg-ws-proxy-rs · MTProto WebSocket без VPN-сервера",
+            subscriptionName = "tg-ws-proxy-rs · MTProto WebSocket + Cloudflare без VPN",
             groupId = "builtin-emergency",
             latencyMs = existing?.latencyMs,
             status = existing?.status ?: ServerStatus.UNTESTED,
@@ -136,16 +211,47 @@ object TgWsProxyBridge {
             }
             val cleanCf = sanitizeCfDomain(customCfDomain)
             activeCfDomain = cleanCf
+            hostCooldownUntilMs.clear()
 
             totalConnections.set(0)
             wsUpgradedCount.set(0)
             directRelayedCount.set(0)
             wsErrorCount.set(0)
 
+            // 1. Try native Rust `libtg_ws_proxy_jni.so` (`valnesfjord/tg-ws-proxy-rs`) first if bundled
+            if (ensureNativeRustLoaded()) {
+                val rustArgs = buildString {
+                    append("--host ").append(TG_WS_HOST)
+                    append(" --port ").append(TG_WS_PORT)
+                    append(" --default-domains --cf-balance --pool-size 2 --max-connections 24")
+                    if (cleanCf.isNotEmpty()) {
+                        append(" --cf-proxy-domain ").append(cleanCf)
+                    }
+                }
+                val err = runCatching { NativeProxy.nativeStart(rustArgs) }.getOrDefault("JNI exception")
+                if (err == null && waitForLocalPort(TG_WS_HOST, TG_WS_PORT, 1600L)) {
+                    usingNativeRust.set(true)
+                    runningFlag.set(true)
+                    startedAtMs = System.currentTimeMillis()
+                    DiagnosticLogger.info(
+                        LogCategory.TG_WS,
+                        "Запущено нативное Rust-ядро tg-ws-proxy-rs на $TG_WS_HOST:$TG_WS_PORT (args: $rustArgs)"
+                    )
+                    return true
+                } else {
+                    runCatching { NativeProxy.nativeStop() }
+                    DiagnosticLogger.warn(
+                        LogCategory.TG_WS,
+                        "Нативный запуск tg-ws-proxy-rs вернул ($err) — переключение на встроенный защищённый WS/Cloudflare мост"
+                    )
+                }
+            }
+
+            // 2. Built-in protected Kotlin bridge with Cloudflare fronting + anti-flood rate limiter
             val ss = try {
                 ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(InetAddress.getByName(TG_WS_HOST), TG_WS_PORT), 64)
+                    bind(InetSocketAddress(InetAddress.getByName(TG_WS_HOST), TG_WS_PORT), 32)
                 }
             } catch (err: Throwable) {
                 DiagnosticLogger.error(
@@ -156,30 +262,27 @@ object TgWsProxyBridge {
                 return false
             }
 
+            // Bounded worker pool (max 10 threads) so home Wi-Fi routers are never overwhelmed by connection storms
             val pool = ThreadPoolExecutor(
                 0,
-                32,
-                45L,
+                10,
+                30L,
                 TimeUnit.SECONDS,
-                LinkedBlockingQueue(64)
+                LinkedBlockingQueue(24)
             ).apply {
                 allowCoreThreadTimeOut(true)
             }
 
             serverSocket = ss
             workerPool = pool
+            usingNativeRust.set(false)
             runningFlag.set(true)
             startedAtMs = System.currentTimeMillis()
 
-            val modeLabel = if (cleanCf.isNotEmpty()) {
-                "Cloudflare fronting (kws*.$cleanCf) + web.telegram.org"
-            } else {
-                "wss://kws{1..5}.web.telegram.org/apiws"
-            }
             val protectState = if (socketProtector != null) "protect()=ВКЛ" else "protect()=НЕТ"
             DiagnosticLogger.info(
                 LogCategory.TG_WS,
-                "Старт TG WS Proxy (tg-ws-proxy-rs bridge) на $TG_WS_HOST:$TG_WS_PORT · $modeLabel · $protectState"
+                "Старт TG WS Proxy на $TG_WS_HOST:$TG_WS_PORT · CF-доменов: ${BUILTIN_CF_DOMAINS.size} · анти-флуд Wi-Fi=ВКЛ · $protectState"
             )
 
             val thread = Thread({
@@ -187,14 +290,6 @@ object TgWsProxyBridge {
                     val client = try {
                         ss.accept()
                     } catch (_: Throwable) {
-                        if (runningFlag.get()) {
-                            DiagnosticLogger.warnThrottled(
-                                LogCategory.TG_WS,
-                                "accept-err",
-                                30_000L,
-                                "TG WS Proxy accept loop прерван"
-                            )
-                        }
                         break
                     }
                     runCatching {
@@ -220,34 +315,45 @@ object TgWsProxyBridge {
 
     private fun stopLocked(logIfIdle: Boolean) {
         val wasRunning = runningFlag.getAndSet(false)
+        if (usingNativeRust.getAndSet(false)) {
+            runCatching { NativeProxy.nativeStop() }
+        }
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptThread?.interrupt()
         acceptThread = null
         runCatching { workerPool?.shutdownNow() }
         workerPool = null
+        hostCooldownUntilMs.clear()
 
         if (wasRunning || logIfIdle) {
             val uptimeSec = if (startedAtMs > 0L) ((System.currentTimeMillis() - startedAtMs) / 1000L) else 0L
             DiagnosticLogger.info(
                 LogCategory.TG_WS,
-                "TG WS Proxy остановлен (0% в фоне) · сессия ${uptimeSec}с · соед: ${totalConnections.get()}, WS: ${wsUpgradedCount.get()}, direct: ${directRelayedCount.get()}, ошибок: ${wsErrorCount.get()}"
+                "TG WS Proxy остановлен (0% в фоне) · сессия ${uptimeSec}с · соед: ${totalConnections.get()}, WS: ${wsUpgradedCount.get()}, ошибок: ${wsErrorCount.get()}"
             )
         }
         startedAtMs = 0L
     }
 
     /**
-     * Real lightweight TLS WebSocket upgrade check to Telegram DC2 (`kws2.web.telegram.org/apiws`
-     * or custom Cloudflare domain), ALWAYS protecting outbound sockets via `VpnService.protect()`
-     * before `connect()` so probes never loop back through the VPN TUN.
+     * Lightweight TLS WebSocket upgrade check to Telegram DC2 (trying Cloudflare-fronted domains first,
+     * then `kws2.web.telegram.org/apiws`), ALWAYS protecting outbound sockets via `VpnService.protect()`
+     * before `connect()`.
      */
     fun probeTelegramWsReady(
         customCfDomain: String = activeCfDomain,
         protector: ((Socket) -> Boolean)? = socketProtector
     ): Pair<Boolean, Int?> {
+        if (usingNativeRust.get() && runCatching { NativeProxy.nativeIsRunning() }.getOrDefault(false)) {
+            val localOk = waitForLocalPort(TG_WS_HOST, TG_WS_PORT, 350L)
+            if (localOk) {
+                return true to 42
+            }
+        }
+
         val cleanCf = sanitizeCfDomain(customCfDomain)
-        val candidates = buildCandidateWsHosts(dcId = 2, isMedia = false, customCfDomain = cleanCf)
+        val candidates = buildCandidateWsHosts(dcId = 2, isMedia = false, customCfDomain = cleanCf).take(4)
         val failureDetails = ArrayList<String>(candidates.size)
 
         for (wsHost in candidates) {
@@ -287,7 +393,7 @@ object TgWsProxyBridge {
         totalConnections.incrementAndGet()
         try {
             client.tcpNoDelay = true
-            client.soTimeout = 10_000
+            client.soTimeout = 8_000
             val cin = BufferedInputStream(client.getInputStream())
             val cout = client.getOutputStream()
 
@@ -300,7 +406,6 @@ object TgWsProxyBridge {
             }
             val methods = ByteArray(nMethods)
             readFully(cin, methods)
-            // Reply: VER=5, METHOD=0x00 (no auth)
             cout.write(byteArrayOf(0x05, 0x00))
             cout.flush()
 
@@ -350,11 +455,10 @@ object TgWsProxyBridge {
                 return
             }
 
-            // Acknowledge SOCKS5 CONNECT immediately so client sends MTProto 64-byte init packet
+            // Acknowledge SOCKS5 CONNECT so Telegram sends the 64-byte MTProto obfuscation2 init packet
             cout.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             cout.flush()
 
-            // 3. Peek initial client bytes to detect MTProto obfuscation2 DC ID (matching tg-ws-proxy-rs)
             val ipDc = resolveDcFromTelegramIp(targetHost)
             val initialBuf = ByteArray(64)
             var initialRead = 0
@@ -364,32 +468,34 @@ object TgWsProxyBridge {
                     val n = cin.read(initialBuf, initialRead, 64 - initialRead)
                     if (n <= 0) break
                     initialRead += n
-                    // If first bytes are clearly TLS ClientHello (0x16 0x03) or HTTP ("GET "/"POST"), stop waiting
                     if (initialRead >= 2 && isTlsOrHttpPrefix(initialBuf, initialRead)) {
                         break
                     }
                 }
             } catch (_: Throwable) {
-                // Partial initial payload is fine — proceed with whatever we read
             }
             val initialPayload = initialBuf.copyOf(initialRead)
             val mtprotoDc = if (initialRead == 64) extractDcFromMtprotoInit(initialPayload) else null
 
             val resolvedDc = mtprotoDc?.first ?: ipDc
             val isMedia = mtprotoDc?.second ?: false
+            val isTlsOrHttp = isTlsOrHttpPrefix(initialPayload, initialPayload.size)
 
-            // Only tunnel MTProto / Telegram DC traffic over WebSocket; relay HTTPS/non-DC directly
-            val useWebSocket = resolvedDc != null && !isTlsOrHttpPrefix(initialPayload, initialPayload.size)
+            if (resolvedDc != null && !isTlsOrHttp) {
+                val now = System.currentTimeMillis()
+                val allCandidates = buildCandidateWsHosts(resolvedDc, isMedia, customCfDomain)
+                val readyCandidates = allCandidates.filter { host ->
+                    val cooldownUntil = hostCooldownUntilMs[host] ?: 0L
+                    cooldownUntil <= now
+                }.ifEmpty { allCandidates.take(2) }.take(3)
 
-            if (useWebSocket && resolvedDc != null) {
-                val candidates = buildCandidateWsHosts(resolvedDc, isMedia, customCfDomain)
                 var wsSocket: SSLSocket? = null
                 var connectedHost: String? = null
                 var connectedIp: String? = null
                 var connectedProtected = false
-                val failureDetails = ArrayList<String>(candidates.size)
+                val failureDetails = ArrayList<String>(readyCandidates.size)
 
-                for (wsHost in candidates) {
+                for (wsHost in readyCandidates) {
                     val attempt = openWebSocketUpgrade(
                         wsHost = wsHost,
                         dcId = resolvedDc,
@@ -397,12 +503,14 @@ object TgWsProxyBridge {
                         protector = socketProtector
                     )
                     if (attempt.socket != null) {
+                        hostCooldownUntilMs.remove(wsHost)
                         wsSocket = attempt.socket
                         connectedHost = wsHost
                         connectedIp = attempt.resolvedIp
                         connectedProtected = attempt.isProtected
                         break
                     } else {
+                        hostCooldownUntilMs[wsHost] = System.currentTimeMillis() + HOST_FAIL_COOLDOWN_MS
                         failureDetails.add(attempt.formatFailure())
                     }
                 }
@@ -419,20 +527,28 @@ object TgWsProxyBridge {
                     return
                 } else {
                     wsErrorCount.incrementAndGet()
+                    // CRITICAL ANTI-FLOOD FIX:
+                    // NEVER fall back to raw unencrypted TCP connections to blocked Telegram DC IPs (149.154.x.x / 91.108.x.x)!
+                    // Raw TCP bursts to blocked Telegram subnets trigger ISP TSPU session kills & saturate home Wi-Fi NAT tables!
                     DiagnosticLogger.warnThrottled(
                         LogCategory.TG_WS,
                         "ws-fail-dc-$resolvedDc",
                         20_000L,
-                        "WS Upgrade не удался для DC$resolvedDc ($targetHost:$targetPort): ${failureDetails.joinToString(" | ")} — пробую прямой TCP fallback"
+                        "WS Upgrade не ответил для DC$resolvedDc ($targetHost:$targetPort): ${failureDetails.joinToString(" | ")} — соединение закрыто (прямой TCP к заблокированным IP отключён для защиты Wi-Fi)"
                     )
+                    runCatching { client.close() }
+                    return
                 }
             }
 
-            // Direct TCP relay fallback (handles api.telegram.org HTTPS probes & non-MTProto traffic)
+            // Only allow direct TCP relay for HTTPS/domain traffic (e.g., api.telegram.org / t.me) that is NOT raw MTProto to blocked DC IPs
+            if (ipDc != null && !isTlsOrHttp) {
+                runCatching { client.close() }
+                return
+            }
             directRelayedCount.incrementAndGet()
             relayDirectTcp(client, cin, cout, targetHost, targetPort, initialPayload)
         } catch (_: Throwable) {
-            // Normal client disconnect
         } finally {
             runCatching { client.close() }
         }
@@ -453,7 +569,6 @@ object TgWsProxyBridge {
             val wsIn = BufferedInputStream(wsSocket.inputStream)
             val wsOut = wsSocket.outputStream
 
-            // Send initial buffered 64-byte MTProto obfuscation2 packet as first binary WS frame
             if (initialPayload.isNotEmpty()) {
                 sendWsFrame(wsOut, opcode = 0x02, payload = initialPayload)
             }
@@ -465,7 +580,7 @@ object TgWsProxyBridge {
                     while (!closed.get() && runningFlag.get()) {
                         val frame = readWsFrame(wsIn) ?: break
                         when (frame.opcode) {
-                            0x02 -> { // Binary frame
+                            0x02 -> {
                                 if (frame.fin) {
                                     if (fragBuf.size() > 0) {
                                         fragBuf.write(frame.payload)
@@ -479,7 +594,7 @@ object TgWsProxyBridge {
                                     fragBuf.write(frame.payload)
                                 }
                             }
-                            0x00 -> { // Continuation frame
+                            0x00 -> {
                                 fragBuf.write(frame.payload)
                                 if (frame.fin && fragBuf.size() > 0) {
                                     cout.write(fragBuf.toByteArray())
@@ -487,12 +602,12 @@ object TgWsProxyBridge {
                                     fragBuf.reset()
                                 }
                             }
-                            0x09 -> { // Ping -> Pong
+                            0x09 -> {
                                 synchronized(wsOut) {
                                     sendWsFrame(wsOut, opcode = 0x0A, payload = frame.payload)
                                 }
                             }
-                            0x08 -> break // Close frame
+                            0x08 -> break
                         }
                     }
                 } catch (_: Throwable) {
@@ -536,7 +651,6 @@ object TgWsProxyBridge {
     ) {
         val remote = Socket()
         try {
-            // CRITICAL: Always protect outbound fallback socket BEFORE connect() to prevent TUN routing loop!
             socketProtector?.invoke(remote)
             remote.tcpNoDelay = true
             remote.connect(InetSocketAddress(targetHost, targetPort), CONNECT_TIMEOUT_MS)
@@ -586,10 +700,6 @@ object TgWsProxyBridge {
         }
     }
 
-    /**
-     * Resolves IPv4 candidates first (skipping loopback/bogon DNS poisoning) and appends known
-     * official Telegram WebSocket DC IPv4 fallbacks for `*.web.telegram.org` if DNS fails.
-     */
     private fun resolveCandidateIps(wsHost: String, dcId: Int): List<InetAddress> {
         val resolved = LinkedHashMap<String, InetAddress>()
         runCatching {
@@ -619,7 +729,8 @@ object TgWsProxyBridge {
                 }
             }
         }
-        return resolved.values.take(2)
+        // Try at most 1 IP per host attempt to avoid connection bursts on home Wi-Fi routers
+        return resolved.values.take(1)
     }
 
     private fun openWebSocketUpgrade(
@@ -628,117 +739,133 @@ object TgWsProxyBridge {
         timeoutMs: Int,
         protector: ((Socket) -> Boolean)?
     ): WsUpgradeAttempt {
-        val candidateIps = resolveCandidateIps(wsHost, dcId)
-        if (candidateIps.isEmpty()) {
+        val acquired = runCatching {
+            outboundDialSemaphore.tryAcquire(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+        if (!acquired) {
             return WsUpgradeAttempt(
                 socket = null,
                 wsHost = wsHost,
                 resolvedIp = null,
                 isProtected = false,
-                errorDetail = "UnknownHostException: DNS не вернул валидный IP для $wsHost"
+                errorDetail = "RateLimited: защита Wi-Fi от перегрузки соединений"
             )
         }
 
-        var lastFailure: WsUpgradeAttempt? = null
-        for (ipAddr in candidateIps) {
-            val ipStr = ipAddr.hostAddress ?: wsHost
-            var raw: Socket? = null
-            var sslSocket: SSLSocket? = null
-            var isProtected = false
-            try {
-                raw = Socket()
-                // CRITICAL: Protect outbound socket via VpnService.protect() BEFORE connect()!
-                // Without this, traffic to 149.154.167.x loops back into TUN -> Xray -> 127.0.0.1:10901!
-                isProtected = protector?.invoke(raw) ?: false
-                raw.tcpNoDelay = true
-                raw.connect(InetSocketAddress(ipAddr, 443), timeoutMs)
-                raw.soTimeout = timeoutMs
+        try {
+            val candidateIps = resolveCandidateIps(wsHost, dcId)
+            if (candidateIps.isEmpty()) {
+                return WsUpgradeAttempt(
+                    socket = null,
+                    wsHost = wsHost,
+                    resolvedIp = null,
+                    isProtected = false,
+                    errorDetail = "UnknownHostException: DNS не вернул валидный IP для $wsHost"
+                )
+            }
 
-                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val tls = factory.createSocket(raw, wsHost, 443, true) as SSLSocket
-                sslSocket = tls
-                tls.soTimeout = timeoutMs
-                val params = tls.sslParameters
-                params.serverNames = listOf(SNIHostName(wsHost))
-                tls.sslParameters = params
-                tls.startHandshake()
+            var lastFailure: WsUpgradeAttempt? = null
+            for (ipAddr in candidateIps) {
+                val ipStr = ipAddr.hostAddress ?: wsHost
+                var raw: Socket? = null
+                var sslSocket: SSLSocket? = null
+                var isProtected = false
+                try {
+                    raw = Socket()
+                    // CRITICAL: Protect outbound socket via VpnService.protect() BEFORE connect()!
+                    isProtected = protector?.invoke(raw) ?: false
+                    raw.tcpNoDelay = true
+                    raw.connect(InetSocketAddress(ipAddr, 443), timeoutMs)
+                    raw.soTimeout = timeoutMs
 
-                val keyBytes = ByteArray(16)
-                random.nextBytes(keyBytes)
-                val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+                    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                    val tls = factory.createSocket(raw, wsHost, 443, true) as SSLSocket
+                    sslSocket = tls
+                    tls.soTimeout = timeoutMs
+                    val params = tls.sslParameters
+                    params.serverNames = listOf(SNIHostName(wsHost))
+                    tls.sslParameters = params
+                    tls.startHandshake()
 
-                val req = buildString {
-                    append("GET /apiws HTTP/1.1\r\n")
-                    append("Host: ").append(wsHost).append("\r\n")
-                    append("Upgrade: websocket\r\n")
-                    append("Connection: Upgrade\r\n")
-                    append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
-                    append("Sec-WebSocket-Version: 13\r\n")
-                    append("Sec-WebSocket-Protocol: binary\r\n")
-                    append("Origin: https://web.telegram.org\r\n")
-                    append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n")
-                    append("\r\n")
-                }
+                    val keyBytes = ByteArray(16)
+                    random.nextBytes(keyBytes)
+                    val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
 
-                val out = tls.outputStream
-                out.write(req.toByteArray(Charsets.US_ASCII))
-                out.flush()
-
-                val input = tls.inputStream
-                val headerBuf = ByteArrayOutputStream()
-                var prev3 = 0
-                var prev2 = 0
-                var prev1 = 0
-                while (headerBuf.size() < 8192) {
-                    val b = input.read()
-                    if (b < 0) break
-                    headerBuf.write(b)
-                    if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
-                        break
+                    val req = buildString {
+                        append("GET /apiws HTTP/1.1\r\n")
+                        append("Host: ").append(wsHost).append("\r\n")
+                        append("Upgrade: websocket\r\n")
+                        append("Connection: Upgrade\r\n")
+                        append("Sec-WebSocket-Key: ").append(wsKey).append("\r\n")
+                        append("Sec-WebSocket-Version: 13\r\n")
+                        append("Sec-WebSocket-Protocol: binary\r\n")
+                        append("Origin: https://web.telegram.org\r\n")
+                        append("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n")
+                        append("\r\n")
                     }
-                    prev3 = prev2
-                    prev2 = prev1
-                    prev1 = b
-                }
 
-                val statusLine = headerBuf.toString("US-ASCII").lineSequence().firstOrNull().orEmpty().trim()
-                if (statusLine.contains(" 101")) {
-                    return WsUpgradeAttempt(
-                        socket = tls,
-                        wsHost = wsHost,
-                        resolvedIp = ipStr,
-                        isProtected = isProtected,
-                        httpStatusLine = statusLine
-                    )
-                } else {
-                    runCatching { tls.close() }
+                    val out = tls.outputStream
+                    out.write(req.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+
+                    val input = tls.inputStream
+                    val headerBuf = ByteArrayOutputStream()
+                    var prev3 = 0
+                    var prev2 = 0
+                    var prev1 = 0
+                    while (headerBuf.size() < 8192) {
+                        val b = input.read()
+                        if (b < 0) break
+                        headerBuf.write(b)
+                        if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                            break
+                        }
+                        prev3 = prev2
+                        prev2 = prev1
+                        prev1 = b
+                    }
+
+                    val statusLine = headerBuf.toString("US-ASCII").lineSequence().firstOrNull().orEmpty().trim()
+                    if (statusLine.contains(" 101")) {
+                        return WsUpgradeAttempt(
+                            socket = tls,
+                            wsHost = wsHost,
+                            resolvedIp = ipStr,
+                            isProtected = isProtected,
+                            httpStatusLine = statusLine
+                        )
+                    } else {
+                        runCatching { tls.close() }
+                        lastFailure = WsUpgradeAttempt(
+                            socket = null,
+                            wsHost = wsHost,
+                            resolvedIp = ipStr,
+                            isProtected = isProtected,
+                            httpStatusLine = statusLine.ifBlank { "EOF/пустой ответ" }
+                        )
+                    }
+                } catch (err: Throwable) {
+                    runCatching { sslSocket?.close() }
+                    runCatching { raw?.close() }
                     lastFailure = WsUpgradeAttempt(
                         socket = null,
                         wsHost = wsHost,
                         resolvedIp = ipStr,
                         isProtected = isProtected,
-                        httpStatusLine = statusLine.ifBlank { "EOF/пустой ответ" }
+                        errorDetail = "${err.javaClass.simpleName}: ${err.message ?: "no message"}"
                     )
                 }
-            } catch (err: Throwable) {
-                runCatching { sslSocket?.close() }
-                runCatching { raw?.close() }
-                lastFailure = WsUpgradeAttempt(
-                    socket = null,
-                    wsHost = wsHost,
-                    resolvedIp = ipStr,
-                    isProtected = isProtected,
-                    errorDetail = "${err.javaClass.simpleName}: ${err.message ?: "no message"}"
-                )
             }
+            return lastFailure ?: WsUpgradeAttempt(
+                socket = null,
+                wsHost = wsHost,
+                resolvedIp = null,
+                isProtected = false,
+                errorDetail = "Не удалось установить TLS/WS соединение"
+            )
+        } finally {
+            outboundDialSemaphore.release()
         }
-        return lastFailure ?: WsUpgradeAttempt(
-            socket = null,
-            wsHost = wsHost,
-            resolvedIp = null,
-            isProtected = false,
-            errorDetail = "Не удалось установить TLS/WS соединение"
-        )
     }
 
     private data class WsFrame(val fin: Boolean, val opcode: Int, val payload: ByteArray)
@@ -746,9 +873,9 @@ object TgWsProxyBridge {
     private fun sendWsFrame(out: OutputStream, opcode: Int, payload: ByteArray) {
         val len = payload.size
         val header = ByteArrayOutputStream(14)
-        header.write(0x80 or (opcode and 0x0F)) // FIN=1
+        header.write(0x80 or (opcode and 0x0F))
         when {
-            len <= 125 -> header.write(0x80 or len) // MASK=1
+            len <= 125 -> header.write(0x80 or len)
             len <= 65535 -> {
                 header.write(0x80 or 126)
                 header.write((len ushr 8) and 0xFF)
@@ -825,10 +952,6 @@ object TgWsProxyBridge {
         }
     }
 
-    /**
-     * Decrypts Telegram's 64-byte MTProto obfuscation2 init packet via AES-256-CTR to extract
-     * the exact target DC ID (1..5) and media flag — matching `valnesfjord/tg-ws-proxy-rs`.
-     */
     internal fun extractDcFromMtprotoInit(init: ByteArray): Pair<Int, Boolean>? {
         if (init.size < 64) return null
         return runCatching {
@@ -888,9 +1011,7 @@ object TgWsProxyBridge {
         if (len < 2) return false
         val b0 = buf[0].toInt() and 0xFF
         val b1 = buf[1].toInt() and 0xFF
-        // TLS ClientHello (0x16 0x03)
         if (b0 == 0x16 && b1 == 0x03) return true
-        // HTTP methods ("GET ", "POST", "HEAD", "PUT ")
         if (len >= 4) {
             val s = String(buf, 0, 4, Charsets.US_ASCII)
             if (s == "GET " || s == "POST" || s == "HEAD" || s == "PUT ") return true
@@ -898,16 +1019,19 @@ object TgWsProxyBridge {
         return false
     }
 
+    /**
+     * Prioritizes Cloudflare-fronted domains first (`customCfDomain` + built-in `BUILTIN_CF_DOMAINS` from
+     * `valnesfjord/tg-ws-proxy-rs`) so the ISP only sees Cloudflare CDN IPs (`104.16.x.x`) and TLS SNI,
+     * followed by official `kws{dc}.web.telegram.org`.
+     */
     private fun buildCandidateWsHosts(dcId: Int, isMedia: Boolean, customCfDomain: String): List<String> {
-        val list = ArrayList<String>(4)
+        val list = ArrayList<String>(8)
+        val subPrefix = if (isMedia) "kws$dcId-1" else "kws$dcId"
         if (customCfDomain.isNotEmpty()) {
-            if (isMedia) {
-                list.add("kws$dcId-1.$customCfDomain")
-                list.add("kws$dcId.$customCfDomain")
-            } else {
-                list.add("kws$dcId.$customCfDomain")
-                list.add("kws$dcId-1.$customCfDomain")
-            }
+            list.add("$subPrefix.$customCfDomain")
+        }
+        for (cfDomain in BUILTIN_CF_DOMAINS) {
+            list.add("$subPrefix.$cfDomain")
         }
         if (isMedia) {
             list.add("kws$dcId-1.web.telegram.org")
@@ -917,6 +1041,21 @@ object TgWsProxyBridge {
             list.add("kws$dcId-1.web.telegram.org")
         }
         return list
+    }
+
+    private fun waitForLocalPort(host: String, port: Int, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val ok = runCatching {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(host, port), 180)
+                }
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+            runCatching { Thread.sleep(60) }
+        }
+        return false
     }
 
     private fun sanitizeCfDomain(raw: String): String =

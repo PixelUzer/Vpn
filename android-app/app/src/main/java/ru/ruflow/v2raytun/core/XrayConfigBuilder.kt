@@ -97,6 +97,9 @@ object XrayConfigBuilder {
         // CRITICAL for AndroidLibXrayLite Lib v40 (Xray-core v26):
         // StartLoop(config, tunFd) sets env `xray.tun.fd = tunFd`.
         // Xray ONLY reads packets from Android VpnService TUN when `"protocol": "tun"` inbound is declared!
+        // In ByeDPI mode (`isByeDpi`), we MUST set `routeOnly = true` in sniffing so Xray passes the
+        // original target IP to `ciadpi` SOCKS5 instead of overriding destination with domain name
+        // (allowing ciadpi to inspect the raw TLS ClientHello SNI and desync googlevideo.com player streams!).
         val inbounds = JSONArray().apply {
             put(
                 JSONObject().apply {
@@ -116,7 +119,7 @@ object XrayConfigBuilder {
                         JSONObject().apply {
                             put("enabled", true)
                             put("destOverride", JSONArray().put("http").put("tls").put("quic"))
-                            put("routeOnly", false)
+                            put("routeOnly", isByeDpi || isTgWsOnly)
                         }
                     )
                 }
@@ -133,7 +136,7 @@ object XrayConfigBuilder {
                         JSONObject().apply {
                             put("enabled", true)
                             put("destOverride", JSONArray().put("http").put("tls").put("quic"))
-                            put("routeOnly", false)
+                            put("routeOnly", isByeDpi || isTgWsOnly)
                         }
                     )
                 }
@@ -218,14 +221,14 @@ object XrayConfigBuilder {
                     put("outboundTag", "direct")
                 }
             )
-            // In ByeDPI mode: block QUIC (UDP/443) so YouTube/Chrome/browsers immediately fall back
-            // to TCP TLS 443 where ciadpi desync works reliably against TSPU throttling!
+            // In ByeDPI mode: block QUIC (UDP/443 and UDP/80) so YouTube video player (`*.googlevideo.com`)
+            // and Chrome immediately fall back to TCP TLS 443 where ciadpi desyncs TSPU DPI!
             if (isByeDpi) {
                 put(
                     JSONObject().apply {
                         put("type", "field")
                         put("network", "udp")
-                        put("port", "443")
+                        put("port", "80,443")
                         put("outboundTag", "block")
                     }
                 )
@@ -396,16 +399,25 @@ object XrayConfigBuilder {
                 put(
                     "settings",
                     JSONObject().apply {
-                        put("domainStrategy", "UseIP")
+                        put("domainStrategy", "UseIPv4")
                         put(
                             "fragment",
                             JSONObject().apply {
                                 put("packets", "tlshello")
-                                put("length", "1-3")
-                                put("interval", "1-5")
+                                put("length", "1-2")
+                                put("interval", "1-2")
                             }
                         )
                     }
+                )
+                put(
+                    "streamSettings",
+                    JSONObject().put(
+                        "sockopt",
+                        JSONObject().apply {
+                            put("tcpNoDelay", true)
+                        }
+                    )
                 )
             }
         }

@@ -28,10 +28,19 @@ object SubscriptionParser {
     private const val KEY_ACTIVE_SERVER_ID = "active_server_id_v1"
     private const val KEY_WATCHDOG_JSON = "watchdog_settings_v1"
 
-    private const val LEGACY_BYEDPI_DEFAULT_ARGS =
+    // Persistent VPN state keys so Quick Settings Tiles ALWAYS match real VpnService state even across process restarts
+    private const val KEY_PERSISTED_CONN_STATE = "persisted_conn_state_v1"
+    private const val KEY_PERSISTED_PAUSE_RESUME_AT = "persisted_pause_resume_at_v1"
+
+    private const val LEGACY_BYEDPI_DEFAULT_ARGS_V1 =
         "--split 1 --disorder 3+s --mod-http=h,d --auto=torst --tlsrec 1+s"
-    private const val NEW_BYEDPI_DEFAULT_ARGS =
+    private const val LEGACY_BYEDPI_DEFAULT_ARGS_V2 =
         "--disorder 1 --tlsrec 1+s --mod-http=h,d --auto=torst --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s"
+    private const val NEW_BYEDPI_DEFAULT_ARGS =
+        "-s1 -q1 -Y -Ar -s5 -o1+s -At -f-1 -r1+s -As -s1 -o1+s -An"
+
+    private val schemeSplitRegex =
+        Regex("(?i)(?=(?:vless|vmess|trojan|ss|ssr|hysteria2|hy2|awg|wireguard|tuic)://)")
 
     suspend fun fetchSubscriptionUrl(rawUrl: String): Result<SubscriptionFetchResult> = withContext(Dispatchers.IO) {
         runCatching {
@@ -155,6 +164,42 @@ object SubscriptionParser {
 
     fun normalizeRawUri(uri: String): String = uri.trim()
 
+    /**
+     * Canonical endpoint identity key (ignoring remarks/fragment `#name`) so two servers on the
+     * SAME host:port with DIFFERENT UUIDs, paths, SNIs, shortIds (`sid`), publicKeys (`pbk`), or
+     * protocols are NEVER collapsed into one!
+     * Fixes the bug where 600 configs sharing ~60 front-end SNI/CDN hosts were reduced to ~60.
+     */
+    fun canonicalEndpointKey(rawUri: String): String {
+        val trimmed = rawUri.trim()
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("vmess://")) {
+            val b64 = trimmed.substringAfter("://").trim()
+            val decoded = decodeBase64Safe(b64)
+            if (decoded != null) {
+                runCatching {
+                    val obj = JSONObject(decoded)
+                    val add = obj.optString("add").trim().lowercase()
+                    val port = obj.optInt("port", 443)
+                    val id = obj.optString("id").trim().lowercase()
+                    val net = obj.optString("net", "tcp").trim().lowercase()
+                    val host = obj.optString("host").trim().lowercase()
+                    val path = obj.optString("path").trim()
+                    val sni = obj.optString("sni").trim().lowercase()
+                    val tls = obj.optString("tls").trim().lowercase()
+                    return "vmess://$id@$add:$port?net=$net&tls=$tls&host=$host&sni=$sni&path=$path"
+                }
+            }
+        }
+        return trimmed.substringBefore("#").trim()
+    }
+
+    /**
+     * Parses any subscription or manual config list (1 to 2000+ configs).
+     * - Supports Base64, mixed plain text + Base64 blocks, and multiple URIs concatenated on a single line.
+     * - Deduplicates ONLY when the actual connection URI (`canonicalEndpointKey`) or exact `rawUri` is identical,
+     *   NEVER dropping distinct configs that happen to share the same `host:port` + `#name`!
+     */
     fun parseSubscriptionPayload(
         rawText: String,
         subscriptionName: String = "Импорт",
@@ -169,32 +214,57 @@ object SubscriptionParser {
             trimmed
         }
 
-        val lines = decodedText
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .toList()
+        // Extract every proxy URI token even if multiple URIs were pasted on a single line or wrapped in Base64 chunks
+        val candidateTokens = ArrayList<String>()
+        for (rawLine in decodedText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
+            if (containsKnownScheme(line)) {
+                val splitPieces = line.split(schemeSplitRegex)
+                for (piece in splitPieces) {
+                    val clean = piece.trim()
+                    if (clean.isNotEmpty() && containsKnownScheme(clean)) {
+                        candidateTokens.add(clean)
+                    }
+                }
+            } else {
+                // Might be an inline Base64 line inside a mixed payload
+                val subDecoded = decodeBase64Safe(line)
+                if (subDecoded != null && containsKnownScheme(subDecoded)) {
+                    for (subLine in subDecoded.lineSequence()) {
+                        val pieces = subLine.trim().split(schemeSplitRegex)
+                        for (p in pieces) {
+                            val clean = p.trim()
+                            if (clean.isNotEmpty() && containsKnownScheme(clean)) {
+                                candidateTokens.add(clean)
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        val result = ArrayList<VpnServer>(lines.size)
-        val seenUris = HashSet<String>()
-        val seenSignatures = HashSet<String>()
-        var skipped = 0
+        val result = ArrayList<VpnServer>(candidateTokens.size)
+        val seenCanonicalEndpoints = HashSet<String>(candidateTokens.size * 2)
+        var skippedInvalid = 0
+        var skippedExactDups = 0
 
-        for ((index, line) in lines.withIndex()) {
-            val parsed = parseSingleUri(line, subscriptionName, groupId, index + 1)
+        for ((index, token) in candidateTokens.withIndex()) {
+            val parsed = parseSingleUri(token, subscriptionName, groupId, index + 1)
             if (parsed == null) {
-                skipped++
+                skippedInvalid++
                 continue
             }
-            val normalizedUri = normalizeRawUri(parsed.rawUri)
-            val signature = "${parsed.protocol}:${parsed.host}:${parsed.port}:${parsed.name}"
-            if (seenUris.add(normalizedUri) && seenSignatures.add(signature)) {
+            val canonicalKey = canonicalEndpointKey(parsed.rawUri)
+            if (seenCanonicalEndpoints.add(canonicalKey)) {
                 result.add(parsed)
+            } else {
+                skippedExactDups++
             }
         }
         DiagnosticLogger.info(
             LogCategory.IMPORT,
-            "Парсинг «$subscriptionName»: распознано ${result.size} уник. узлов, пропущено строк: $skipped"
+            "Парсинг «$subscriptionName»: импортировано ${result.size} из ${candidateTokens.size} конфигов (точных дубликатов: $skippedExactDups, повреждённых: $skippedInvalid)"
         )
         return result
     }
@@ -205,10 +275,12 @@ object SubscriptionParser {
             lower.contains("vmess://") ||
             lower.contains("trojan://") ||
             lower.contains("ss://") ||
+            lower.contains("ssr://") ||
             lower.contains("hysteria2://") ||
             lower.contains("hy2://") ||
             lower.contains("awg://") ||
-            lower.contains("wireguard://")
+            lower.contains("wireguard://") ||
+            lower.contains("tuic://")
     }
 
     private fun decodeBase64Safe(input: String): String? {
@@ -216,58 +288,70 @@ object SubscriptionParser {
             val normalized = input.replace("\\s".toRegex(), "")
                 .replace('-', '+')
                 .replace('_', '/')
+            if (normalized.length < 8) return null
             val padded = normalized + "=".repeat((4 - normalized.length % 4) % 4)
             String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
         }.getOrNull()
     }
 
     private fun parseSingleUri(uriStr: String, subName: String, groupId: String, seq: Int): VpnServer? {
-        val lower = uriStr.lowercase()
+        val cleanUri = uriStr.trim()
+        val lower = cleanUri.lowercase()
         return when {
-            lower.startsWith("vmess://") -> parseVmess(uriStr, subName, groupId, seq)
-            lower.startsWith("vless://") -> parseGenericUri(uriStr, VpnProtocol.VLESS, 443, subName, groupId, seq)
-            lower.startsWith("trojan://") -> parseGenericUri(uriStr, VpnProtocol.TROJAN, 443, subName, groupId, seq)
-            lower.startsWith("ss://") -> parseShadowsocks(uriStr, subName, groupId, seq)
-            lower.startsWith("hysteria2://") || lower.startsWith("hy2://") ->
-                parseGenericUri(uriStr, VpnProtocol.HYSTERIA2, 443, subName, groupId, seq)
+            lower.startsWith("vmess://") -> parseVmess(cleanUri, subName, groupId, seq)
+            lower.startsWith("vless://") -> parseGenericUri(cleanUri, VpnProtocol.VLESS, 443, subName, groupId, seq)
+            lower.startsWith("trojan://") -> parseGenericUri(cleanUri, VpnProtocol.TROJAN, 443, subName, groupId, seq)
+            lower.startsWith("ss://") || lower.startsWith("ssr://") -> parseShadowsocks(cleanUri, subName, groupId, seq)
+            lower.startsWith("hysteria2://") || lower.startsWith("hy2://") || lower.startsWith("tuic://") ->
+                parseGenericUri(cleanUri, VpnProtocol.HYSTERIA2, 443, subName, groupId, seq)
             lower.startsWith("awg://") || lower.startsWith("wireguard://") ->
-                parseGenericUri(uriStr, VpnProtocol.AMNEZIA_WG, 51820, subName, groupId, seq)
+                parseGenericUri(cleanUri, VpnProtocol.AMNEZIA_WG, 51820, subName, groupId, seq)
             else -> null
         }
     }
 
     private fun parseVmess(uriStr: String, subName: String, groupId: String, seq: Int): VpnServer? {
-        val b64 = uriStr.substringAfter("://").trim()
-        val jsonText = decodeBase64Safe(b64) ?: return null
-        return runCatching {
-            val obj = JSONObject(jsonText)
-            val host = obj.optString("add").trim()
-            val port = obj.optInt("port", 443)
-            if (host.isEmpty()) return null
-            val name = obj.optString("ps").trim().ifEmpty { "VMess #$seq ($host)" }
-            VpnServer(
-                id = UUID.randomUUID().toString(),
-                name = name,
-                protocol = VpnProtocol.VMESS,
-                host = host,
-                port = port,
-                rawUri = uriStr,
-                subscriptionName = subName,
-                groupId = groupId
-            )
-        }.getOrNull()
+        val afterScheme = uriStr.substringAfter("://").trim()
+        val rawPart = afterScheme.substringBefore("#").trim()
+        val fragment = if (afterScheme.contains("#")) decodeUrlComponent(afterScheme.substringAfter("#")).trim() else ""
+        val jsonText = decodeBase64Safe(rawPart) ?: decodeBase64Safe(afterScheme)
+        if (jsonText != null && jsonText.trimStart().startsWith("{") && jsonText.trimEnd().endsWith("}")) {
+            val parsedJson = runCatching {
+                val obj = JSONObject(jsonText)
+                val host = obj.optString("add").trim().ifEmpty { obj.optString("host").trim() }
+                val port = obj.optString("port", "443").trim().toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: obj.optInt("port", 443)
+                if (host.isEmpty()) return@runCatching null
+                val name = obj.optString("ps").trim()
+                    .ifEmpty { fragment }
+                    .ifEmpty { "VMess #$seq ($host)" }
+                VpnServer(
+                    id = UUID.randomUUID().toString(),
+                    name = name,
+                    protocol = VpnProtocol.VMESS,
+                    host = host,
+                    port = port,
+                    rawUri = uriStr,
+                    subscriptionName = subName,
+                    groupId = groupId
+                )
+            }.getOrNull()
+            if (parsedJson != null) return parsedJson
+        }
+        // Fallback: non-JSON standard URI format vmess://uuid@host:port?...#name (Shadowrocket / Xray style)
+        return parseGenericUri(uriStr, VpnProtocol.VMESS, 443, subName, groupId, seq)
     }
 
     private fun parseShadowsocks(uriStr: String, subName: String, groupId: String, seq: Int): VpnServer? {
         return runCatching {
             val fragment = uriStr.substringAfter("#", "")
-            val nameDecoded = if (fragment.isNotEmpty()) decodeUrlComponent(fragment) else ""
-            val body = uriStr.substringAfter("://").substringBefore("#").substringBefore("?")
+            val nameDecoded = if (fragment.isNotEmpty()) decodeUrlComponent(fragment).trim() else ""
+            val body = uriStr.substringAfter("://").substringBefore("#").substringBefore("?").trim().trimEnd('/')
             val hostPort = if (body.contains("@")) {
-                body.substringAfter("@")
+                body.substringAfterLast("@")
             } else {
                 val decoded = decodeBase64Safe(body) ?: return null
-                decoded.substringAfter("@")
+                if (decoded.contains("@")) decoded.substringAfterLast("@") else decoded
             }
             val (host, port) = splitHostPort(hostPort, 8388)
             if (host.isEmpty()) return null
@@ -317,7 +401,7 @@ object SubscriptionParser {
     }
 
     private fun splitHostPort(hostPort: String, defaultPort: Int): Pair<String, Int> {
-        val trimmed = hostPort.trim()
+        val trimmed = hostPort.trim().trimEnd('/')
         if (trimmed.startsWith("[")) {
             val closing = trimmed.indexOf(']')
             if (closing > 1) {
@@ -341,7 +425,10 @@ object SubscriptionParser {
     }
 
     private fun decodeUrlComponent(value: String): String {
-        return runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+        return runCatching {
+            // Preserve literal '+' signs in server names when decoding percent-encoded fragments
+            URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
+        }.getOrDefault(value)
     }
 
     fun saveServers(context: Context, servers: List<VpnServer>) {
@@ -468,10 +555,6 @@ object SubscriptionParser {
         }.getOrDefault(emptyList())
     }
 
-    /**
-     * Migrates pre-existing saved servers (from older versions without ConfigGroup metadata)
-     * into explicit ConfigGroup entries so every server cleanly belongs to a visible group header.
-     */
     fun ensureGroupsForServers(
         existingGroups: List<ConfigGroup>,
         servers: List<VpnServer>
@@ -507,6 +590,30 @@ object SubscriptionParser {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_ACTIVE_SERVER_ID, null)
         }.getOrNull()
+    }
+
+    fun savePersistedConnectionState(context: Context, stateName: String, pauseResumeAtMillis: Long? = null) {
+        runCatching {
+            val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            editor.putString(KEY_PERSISTED_CONN_STATE, stateName)
+            if (pauseResumeAtMillis != null && pauseResumeAtMillis > 0L) {
+                editor.putLong(KEY_PERSISTED_PAUSE_RESUME_AT, pauseResumeAtMillis)
+            } else {
+                editor.remove(KEY_PERSISTED_PAUSE_RESUME_AT)
+            }
+            editor.apply()
+        }
+    }
+
+    fun loadPersistedConnectionState(context: Context): Pair<String?, Long?> {
+        return runCatching {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val stateName = prefs.getString(KEY_PERSISTED_CONN_STATE, null)
+            val resumeAt = if (prefs.contains(KEY_PERSISTED_PAUSE_RESUME_AT)) {
+                prefs.getLong(KEY_PERSISTED_PAUSE_RESUME_AT, 0L).takeIf { it > 0L }
+            } else null
+            stateName to resumeAt
+        }.getOrDefault(null to null)
     }
 
     fun saveWatchdogSettings(context: Context, settings: WatchdogSettings) {
@@ -545,7 +652,9 @@ object SubscriptionParser {
             val obj = JSONObject(raw)
             val savedByeDpiArgs = obj.optString("byeDpiCmdArgs", NEW_BYEDPI_DEFAULT_ARGS).trim()
             val effectiveByeDpiArgs = when {
-                savedByeDpiArgs.isBlank() || savedByeDpiArgs == LEGACY_BYEDPI_DEFAULT_ARGS -> NEW_BYEDPI_DEFAULT_ARGS
+                savedByeDpiArgs.isBlank() ||
+                    savedByeDpiArgs == LEGACY_BYEDPI_DEFAULT_ARGS_V1 ||
+                    savedByeDpiArgs == LEGACY_BYEDPI_DEFAULT_ARGS_V2 -> NEW_BYEDPI_DEFAULT_ARGS
                 else -> savedByeDpiArgs
             }
             val priority = runCatching {

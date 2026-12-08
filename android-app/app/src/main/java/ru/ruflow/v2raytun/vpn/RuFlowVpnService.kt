@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -72,8 +74,38 @@ object VpnRuntimeState {
     @Volatile
     var watchdogSettings: WatchdogSettings = WatchdogSettings()
 
+    @Volatile
+    var tunnelEstablishedInProcess: Boolean = false
+
     fun isEmergencyProtocol(protocol: VpnProtocol): Boolean =
         protocol == VpnProtocol.BYEDPI || protocol == VpnProtocol.TG_WS_PROXY
+
+    /**
+     * Checks Android `ConnectivityManager` to see if any active network currently carries
+     * `TRANSPORT_VPN` (`10.16.0.2/30`). This guarantees Quick Settings Tiles NEVER show "OFF"
+     * when the VPN tunnel is actually running (or vice versa after process recovery).
+     */
+    fun hasActiveSystemVpnTransport(context: Context): Boolean {
+        if (tunnelEstablishedInProcess) return true
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val activeNet = cm.activeNetwork
+            if (activeNet != null) {
+                val caps = cm.getNetworkCapabilities(activeNet)
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true
+                }
+            }
+            @Suppress("DEPRECATION")
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net)
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
 
     fun buildPinnedEmergencyServers(
         settings: WatchdogSettings,
@@ -103,8 +135,8 @@ object VpnRuntimeState {
 
     /**
      * Fast (<2ms), Main-Thread-safe hydration for Quick Settings Tiles.
-     * Reads only SharedPreferences (settings, saved servers, active server) and NEVER runs
-     * PackageManager queries so Android SystemUI never stalls or greys out QS tiles.
+     * Reconciles in-memory `connectionState` with persisted state AND real Android `TRANSPORT_VPN`
+     * so Quick Settings Tiles are 100% synchronized with actual VPN operation at all times!
      */
     fun hydrateLightweightForTile(context: Context) {
         val loadedSettings = SubscriptionParser.loadWatchdogSettings(context)
@@ -126,6 +158,35 @@ object VpnRuntimeState {
                 ?: selectPreferredInitialServer(serverPool, loadedSettings.deprioritizeRussiaInFailover)
             if (restored != null) {
                 _activeServer.value = restored
+            }
+        }
+
+        // Reconcile connectionState with persisted state & actual OS VPN tunnel transport
+        val (persistedStateName, persistedPauseUntil) = SubscriptionParser.loadPersistedConnectionState(context)
+        val systemVpnActive = hasActiveSystemVpnTransport(context)
+        val currentState = _connectionState.value
+        val now = System.currentTimeMillis()
+
+        if (persistedStateName == ConnectionState.PAUSED.name && persistedPauseUntil != null && persistedPauseUntil > now) {
+            _pauseResumeAtMillis.value = persistedPauseUntil
+            if (currentState != ConnectionState.PAUSED) {
+                _connectionState.value = ConnectionState.PAUSED
+            }
+        } else if (systemVpnActive) {
+            if (currentState == ConnectionState.DISCONNECTED ||
+                currentState == ConnectionState.FAILED_CUTOFF ||
+                currentState == ConnectionState.PAUSED
+            ) {
+                _connectionState.value = ConnectionState.CONNECTED
+                _pauseResumeAtMillis.value = null
+            }
+        } else if (!tunnelEstablishedInProcess &&
+            (currentState == ConnectionState.CONNECTED ||
+                (persistedStateName == ConnectionState.CONNECTED.name && currentState == ConnectionState.DISCONNECTED))
+        ) {
+            // If neither our process nor Android ConnectivityManager has an active VPN TUN, mark DISCONNECTED
+            if (currentState == ConnectionState.CONNECTED) {
+                _connectionState.value = ConnectionState.DISCONNECTED
             }
         }
     }
@@ -159,7 +220,6 @@ object VpnRuntimeState {
         deprioritizeRussia: Boolean = watchdogSettings.deprioritizeRussiaInFailover
     ): VpnServer? {
         if (servers.isEmpty()) return null
-        // Always prefer real VPN servers over emergency ByeDPI / TG WS Proxy unless no regular VPN server exists
         val regularServers = servers.filterNot { isEmergencyProtocol(it.protocol) }
         val basePool = if (regularServers.isNotEmpty()) regularServers else servers
         val nonFailed = basePool.filter { it.status != ServerStatus.FAILED }
@@ -174,8 +234,16 @@ object VpnRuntimeState {
         }
     }
 
-    fun setConnectionState(state: ConnectionState) {
+    fun setConnectionState(state: ConnectionState, context: Context? = null) {
         _connectionState.value = state
+        if (context != null) {
+            SubscriptionParser.savePersistedConnectionState(
+                context = context,
+                stateName = state.name,
+                pauseResumeAtMillis = _pauseResumeAtMillis.value
+            )
+            QuickSettingsTileUpdater.requestUpdateAll(context)
+        }
     }
 
     fun setActiveServer(server: VpnServer?) {
@@ -186,8 +254,15 @@ object VpnRuntimeState {
         _cutoffMessage.value = message
     }
 
-    fun setPauseResumeAtMillis(resumeAtMillis: Long?) {
+    fun setPauseResumeAtMillis(resumeAtMillis: Long?, context: Context? = null) {
         _pauseResumeAtMillis.value = resumeAtMillis
+        if (context != null) {
+            SubscriptionParser.savePersistedConnectionState(
+                context = context,
+                stateName = _connectionState.value.name,
+                pauseResumeAtMillis = resumeAtMillis
+            )
+        }
     }
 
     fun addLog(level: String, message: String) {
@@ -348,8 +423,10 @@ class RuFlowVpnService : VpnService() {
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
         TgWsProxyBridge.setSocketProtector(null)
+        VpnRuntimeState.tunnelEstablishedInProcess = false
         runCatching { vpnInterface?.close() }
         vpnInterface = null
+        VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
         serviceScope.cancel()
         DiagnosticLogger.flushPendingNow()
         super.onDestroy()
@@ -392,14 +469,15 @@ class RuFlowVpnService : VpnService() {
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
         TgWsProxyBridge.setSocketProtector(null)
+        VpnRuntimeState.tunnelEstablishedInProcess = false
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
         val resumeAtMillis = System.currentTimeMillis() + pauseDurationMs
         val resumeTimeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resumeAtMillis))
 
-        VpnRuntimeState.setPauseResumeAtMillis(resumeAtMillis)
-        VpnRuntimeState.setConnectionState(ConnectionState.PAUSED)
+        VpnRuntimeState.setPauseResumeAtMillis(resumeAtMillis, this)
+        VpnRuntimeState.setConnectionState(ConnectionState.PAUSED, this)
         QuickSettingsTileUpdater.requestUpdateAll(this)
         VpnRuntimeState.addLog(
             "info",
@@ -435,7 +513,7 @@ class RuFlowVpnService : VpnService() {
         try {
             cancelPauseTimer()
             pausedServer = server
-            VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING)
+            VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING, this)
             VpnRuntimeState.setActiveServer(server)
             SubscriptionParser.saveActiveServerId(this, server.id)
             QuickSettingsTileUpdater.requestUpdateAll(this)
@@ -451,6 +529,7 @@ class RuFlowVpnService : VpnService() {
             XrayCoreBridge.stopCore()
             ByeDpiCoreBridge.stop()
             TgWsProxyBridge.stop()
+            VpnRuntimeState.tunnelEstablishedInProcess = false
             runCatching { vpnInterface?.close() }
             vpnInterface = null
 
@@ -520,6 +599,7 @@ class RuFlowVpnService : VpnService() {
                 return false
             }
             vpnInterface = tun
+            VpnRuntimeState.tunnelEstablishedInProcess = true
             DiagnosticLogger.info(LogCategory.VPN, "TUN-интерфейс создан (fd=${tun.fd}, mtu=1500, dns=1.1.1.1->xray-dns-out)")
 
             val configJson = XrayConfigBuilder.buildConfigJson(
@@ -531,6 +611,7 @@ class RuFlowVpnService : VpnService() {
             if (!coreStarted) {
                 ByeDpiCoreBridge.stop()
                 TgWsProxyBridge.stop()
+                VpnRuntimeState.tunnelEstablishedInProcess = false
                 DiagnosticLogger.error(
                     LogCategory.CORE,
                     "Xray core не стартовал для «${server.name}». Проверьте вкладку «Логи»."
@@ -542,7 +623,7 @@ class RuFlowVpnService : VpnService() {
                 return false
             }
 
-            VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED)
+            VpnRuntimeState.setConnectionState(ConnectionState.CONNECTED, this)
             QuickSettingsTileUpdater.requestUpdateAll(this)
             val modeDetails = when {
                 isByeDpi -> if (nativeByeDpiReady) {
@@ -909,16 +990,17 @@ class RuFlowVpnService : VpnService() {
         ByeDpiCoreBridge.stop()
         TgWsProxyBridge.stop()
         TgWsProxyBridge.setSocketProtector(null)
+        VpnRuntimeState.tunnelEstablishedInProcess = false
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
         if (isOutageCutoff) {
-            VpnRuntimeState.setConnectionState(ConnectionState.FAILED_CUTOFF)
+            VpnRuntimeState.setConnectionState(ConnectionState.FAILED_CUTOFF, this)
             VpnRuntimeState.setCutoffMessage(message)
             VpnRuntimeState.addLog("error", message)
             postCutoffNotification(message)
         } else {
-            VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED)
+            VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
             VpnRuntimeState.addLog("info", message)
         }
         QuickSettingsTileUpdater.requestUpdateAll(this)

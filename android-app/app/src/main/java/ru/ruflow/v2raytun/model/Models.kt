@@ -170,7 +170,7 @@ data class WatchdogSettings(
     val pauseDurationMinutes: Int = 15,
     val experimentalFeaturesEnabled: Boolean = false,
     val byeDpiEmergencyEnabled: Boolean = false,
-    val byeDpiCmdArgs: String = "--disorder 1 --tlsrec 1+s --mod-http=h,d --auto=torst --oob 1 --tlsrec 1+s --auto=torst --fake -1 --ttl 8 --tlsrec 1+s",
+    val byeDpiCmdArgs: String = "-s1 -q1 -Y -Ar -s5 -o1+s -At -f-1 -r1+s -As -s1 -o1+s -An",
     val tgWsProxyEnabled: Boolean = false,
     val tgWsCustomCfDomain: String = "",
     val emergencyFallbackPriority: EmergencyFallbackPriority = EmergencyFallbackPriority.BYEDPI_FIRST

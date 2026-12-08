@@ -393,13 +393,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@fold "Ошибка: подписка «${group.name}» вернула 0 рабочих конфигов"
                 }
 
-                // Reconcile without duplicates: preserve server IDs and ping metrics for unchanged rawUris
+                // Reconcile without duplicates: preserve server IDs and ping metrics for unchanged endpoints
                 val oldByUri = _servers.value
                     .filter { !VpnRuntimeState.isEmergencyProtocol(it.protocol) && it.groupId == group.id }
-                    .associateBy { SubscriptionParser.normalizeRawUri(it.rawUri) }
+                    .associateBy { SubscriptionParser.canonicalEndpointKey(it.rawUri) }
 
                 val reconciled = parsedFresh.map { fresh ->
-                    val prev = oldByUri[SubscriptionParser.normalizeRawUri(fresh.rawUri)]
+                    val prev = oldByUri[SubscriptionParser.canonicalEndpointKey(fresh.rawUri)]
                     if (prev != null) {
                         fresh.copy(
                             id = prev.id,
@@ -931,10 +931,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val existingRegular = _servers.value.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
                     val existingUrisInGroup = existingRegular
                         .filter { it.groupId == targetGroup.id }
-                        .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+                        .map { SubscriptionParser.canonicalEndpointKey(it.rawUri) }
                         .toHashSet()
                     val freshUnique = parsed.filter {
-                        existingUrisInGroup.add(SubscriptionParser.normalizeRawUri(it.rawUri))
+                        existingUrisInGroup.add(SubscriptionParser.canonicalEndpointKey(it.rawUri))
                     }
                     val skippedDups = parsed.size - freshUnique.size
                     val updatedGroups = if (existingGroup != null) {
@@ -968,6 +968,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _isImporting.value = false
         }
+    }
+
+    fun importFromClipboard(groupName: String, onDone: (String) -> Unit) {
+        val ctx = getApplication<Application>()
+        val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = clipboard?.primaryClip
+        if (clip == null || clip.itemCount == 0) {
+            _importStatus.value = "Буфер обмена пуст — сначала скопируйте конфиги или ссылку подписки"
+            return
+        }
+        val sb = StringBuilder()
+        for (i in 0 until clip.itemCount) {
+            val part = clip.getItemAt(i)?.coerceToText(ctx)?.toString().orEmpty().trim()
+            if (part.isNotEmpty()) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(part)
+            }
+        }
+        val fullText = sb.toString().trim()
+        if (fullText.isEmpty()) {
+            _importStatus.value = "В буфере обмена нет текста"
+            return
+        }
+        importFromUrlOrText(fullText, groupName, onDone)
     }
 
     fun clearImportStatus() {

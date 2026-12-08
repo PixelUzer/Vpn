@@ -14,7 +14,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import ru.ruflow.v2raytun.MainActivity
 import ru.ruflow.v2raytun.core.DiagnosticLogger
@@ -90,6 +92,7 @@ private fun TileService.startVpnFromTile(
     }
 
     DiagnosticLogger.info(LogCategory.VPN, "Quick Settings ($tileName): запуск VPN")
+    VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING, this)
     val startIntent = Intent(this, RuFlowVpnService::class.java).apply {
         action = RuFlowVpnService.ACTION_START
     }
@@ -103,7 +106,8 @@ private fun TileService.startVpnFromTile(
 
 /**
  * Quick Settings Tile #1: Full VPN ON / Full VPN OFF.
- * Always ACTIVE or INACTIVE (never gray/disabled) and observes VpnRuntimeState live while the QS shade is open.
+ * Synchronizes both via live StateFlow AND periodic OS `TRANSPORT_VPN` reconciliation while the QS panel is open,
+ * so it NEVER desynchronizes even if Android kills/restarts the UI process in background.
  */
 class VpnToggleTileService : TileService() {
 
@@ -122,11 +126,19 @@ class VpnToggleTileService : TileService() {
         renderTileState()
         observeJob?.cancel()
         observeJob = tileScope.launch {
-            combine(
-                VpnRuntimeState.connectionState,
-                VpnRuntimeState.activeServer,
-                VpnRuntimeState.pauseResumeAtMillis
-            ) { _, _, _ -> Unit }.collect {
+            launch {
+                combine(
+                    VpnRuntimeState.connectionState,
+                    VpnRuntimeState.activeServer,
+                    VpnRuntimeState.pauseResumeAtMillis
+                ) { _, _, _ -> Unit }.collect {
+                    renderTileState()
+                }
+            }
+            // While QS shade is open, re-verify actual Android VPN transport every 1.2s so tile never lags or desyncs
+            while (isActive) {
+                delay(1200L)
+                VpnRuntimeState.hydrateLightweightForTile(this@VpnToggleTileService)
                 renderTileState()
             }
         }
@@ -150,26 +162,24 @@ class VpnToggleTileService : TileService() {
         val state = VpnRuntimeState.connectionState.value
         val isActive = state == ConnectionState.CONNECTED ||
             state == ConnectionState.CONNECTING ||
-            state == ConnectionState.SWITCHING
+            state == ConnectionState.SWITCHING ||
+            VpnRuntimeState.hasActiveSystemVpnTransport(this)
 
         if (isActive) {
             DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Вкл/Выкл): полное отключение VPN")
+            VpnRuntimeState.tunnelEstablishedInProcess = false
+            VpnRuntimeState.setPauseResumeAtMillis(null, this)
+            VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
             val stopIntent = Intent(this, RuFlowVpnService::class.java).apply {
                 action = RuFlowVpnService.ACTION_STOP
             }
-            val stopped = runCatching {
-                startService(stopIntent)
-                true
-            }.getOrDefault(false)
-            if (!stopped) {
-                VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED)
-                QuickSettingsTileUpdater.requestUpdateAll(this)
-            }
+            runCatching { startService(stopIntent) }
             applyTileAppearance(
                 state = Tile.STATE_INACTIVE,
                 label = "Экстремистов.net",
                 subtitle = "Отключён"
             )
+            QuickSettingsTileUpdater.requestUpdateAll(this)
             return
         }
 
@@ -179,6 +189,7 @@ class VpnToggleTileService : TileService() {
                 label = "Экстремистов.net",
                 subtitle = "Подключение..."
             )
+            QuickSettingsTileUpdater.requestUpdateAll(this)
         } else {
             renderTileState()
         }
@@ -250,11 +261,18 @@ class VpnPauseTileService : TileService() {
         renderTileState()
         observeJob?.cancel()
         observeJob = tileScope.launch {
-            combine(
-                VpnRuntimeState.connectionState,
-                VpnRuntimeState.activeServer,
-                VpnRuntimeState.pauseResumeAtMillis
-            ) { _, _, _ -> Unit }.collect {
+            launch {
+                combine(
+                    VpnRuntimeState.connectionState,
+                    VpnRuntimeState.activeServer,
+                    VpnRuntimeState.pauseResumeAtMillis
+                ) { _, _, _ -> Unit }.collect {
+                    renderTileState()
+                }
+            }
+            while (isActive) {
+                delay(1200L)
+                VpnRuntimeState.hydrateLightweightForTile(this@VpnPauseTileService)
                 renderTileState()
             }
         }
@@ -277,38 +295,46 @@ class VpnPauseTileService : TileService() {
         VpnRuntimeState.hydrateLightweightForTile(this)
         val state = VpnRuntimeState.connectionState.value
         val pauseMinutes = VpnRuntimeState.watchdogSettings.pauseDurationMinutes.coerceIn(1, 720)
+        val isVpnRunning = state == ConnectionState.CONNECTED ||
+            state == ConnectionState.CONNECTING ||
+            state == ConnectionState.SWITCHING ||
+            (state != ConnectionState.PAUSED && VpnRuntimeState.hasActiveSystemVpnTransport(this))
 
-        when (state) {
-            ConnectionState.CONNECTED, ConnectionState.CONNECTING, ConnectionState.SWITCHING -> {
-                DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Пауза): отключение VPN на $pauseMinutes мин")
-                val pauseIntent = Intent(this, RuFlowVpnService::class.java).apply {
-                    action = RuFlowVpnService.ACTION_PAUSE_15M
-                }
-                runCatching {
-                    ContextCompat.startForegroundService(this, pauseIntent)
-                }.onFailure { err ->
-                    DiagnosticLogger.error(LogCategory.VPN, "Ошибка паузы VPN из Quick Settings: ${err.message}", err)
-                }
-                applyTileAppearance(
-                    state = Tile.STATE_INACTIVE,
-                    label = "Пауза VPN",
-                    subtitle = "Пауза на $pauseMinutes мин"
-                )
+        if (isVpnRunning) {
+            DiagnosticLogger.info(LogCategory.VPN, "Quick Settings (Пауза): отключение VPN на $pauseMinutes мин")
+            val resumeAt = System.currentTimeMillis() + pauseMinutes * 60_000L
+            VpnRuntimeState.tunnelEstablishedInProcess = false
+            VpnRuntimeState.setPauseResumeAtMillis(resumeAt, this)
+            VpnRuntimeState.setConnectionState(ConnectionState.PAUSED, this)
+            val pauseIntent = Intent(this, RuFlowVpnService::class.java).apply {
+                action = RuFlowVpnService.ACTION_PAUSE_15M
             }
-            ConnectionState.PAUSED, ConnectionState.DISCONNECTED, ConnectionState.FAILED_CUTOFF -> {
-                val started = startVpnFromTile(
-                    tileName = if (state == ConnectionState.PAUSED) "Пауза · старт" else "Пауза · запуск VPN",
-                    requestCode = 403
+            runCatching {
+                ContextCompat.startForegroundService(this, pauseIntent)
+            }.onFailure { err ->
+                DiagnosticLogger.error(LogCategory.VPN, "Ошибка паузы VPN из Quick Settings: ${err.message}", err)
+            }
+            val resumeTimeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resumeAt))
+            applyTileAppearance(
+                state = Tile.STATE_INACTIVE,
+                label = "Пауза VPN",
+                subtitle = "Пауза до $resumeTimeStr"
+            )
+            QuickSettingsTileUpdater.requestUpdateAll(this)
+        } else {
+            val started = startVpnFromTile(
+                tileName = if (state == ConnectionState.PAUSED) "Пауза · старт" else "Пауза · запуск VPN",
+                requestCode = 403
+            )
+            if (started) {
+                applyTileAppearance(
+                    state = Tile.STATE_ACTIVE,
+                    label = "Пауза VPN",
+                    subtitle = "Подключение..."
                 )
-                if (started) {
-                    applyTileAppearance(
-                        state = Tile.STATE_ACTIVE,
-                        label = "Пауза VPN",
-                        subtitle = "Подключение..."
-                    )
-                } else {
-                    renderTileState()
-                }
+                QuickSettingsTileUpdater.requestUpdateAll(this)
+            } else {
+                renderTileState()
             }
         }
     }

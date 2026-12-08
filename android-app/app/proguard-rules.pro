@@ -1,3 +1,4 @@
 -keep class io.github.romanvht.byedpi.core.** { *; }
 -keep class io.github.dovecoteescapee.byedpi.core.** { *; }
+-keep class io.github.valnesfjord.tgwsproxyrs.** { *; }
 -keep class libv2ray.** { *; }

@@ -1,0 +1,390 @@
+=== Экстремистов.net Diagnostic Report ===
+Generated: 2026-12-07 15:18:52.246
+App Version: 2.1.10-android16-amoled (code 170)
+Device: Google Pixel 10 Pro XL (mustang)
+Android: 17 (API 37)
+Supported ABIs: arm64-v8a
+libv2ray.aar present: true (Lib v40, Xray-core v26.11.9)
+geoip.dat ready: true | geosite.dat ready: true
+
+--- Errors & Warnings (50) ---
+[2026-12-07 15:18:42.927] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:17:06.588] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:16:54.971] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:16:37.841] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:15:43.036] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 15:15:43.036] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 15:15:42.994] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:14:28.633] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 15:14:28.633] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 15:14:28.595] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:13:43.671] [WARN] [TG_WS] WS Upgrade не удался для DC2 (149.154.167.51:443): kws2.web.telegram.org(149.154.167.220, protected=false, err=SocketTimeoutException: failed to connect to /149.154.167.220 (port 443) from /10.128.23.42 (port 55546) after 4500ms) | kws2-1.web.telegram.org(149.154.167.220, protected=false, err=SocketTimeoutException: failed to connect to /149.154.167.220 (port 443) from /10.128.23.42 (port 34020) after 4500ms) — пробую прямой TCP fallback
+[2026-12-07 15:13:41.681] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 15:13:41.680] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 15:13:41.621] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:12:07.220] [WARN] [PING] Пример сбоя «🇮🇹 🎮 ⚡️ ⭐️ Италия» (VLESS): proxyerror: Get "https://www.google.com/generate_204": io: read/write on closed pipe
+[2026-12-07 15:12:03.771] [WARN] [PING] Пример сбоя «🇪🇪 🎮 ⚡️ ⭐️ LTE Авто - Эстония» (VLESS): proxyerror: Get "https://www.google.com/generate_204": EOF
+[2026-12-07 15:11:57.516] [WARN] [PING] Пример сбоя «🇸🇬 ⚡️ ⭐️ LTE Авто - Сингапур» (VLESS): proxyerror: Get "https://www.google.com/generate_204": EOF
+[2026-12-07 15:08:41.611] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:07:02.362] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 15:07:02.361] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 15:07:02.319] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:04:20.730] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 15:04:20.729] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 15:04:20.685] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 14:59:34.338] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 14:59:34.338] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 14:59:34.293] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 14:58:33.656] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 14:58:33.655] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 14:58:33.608] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 14:55:57.713] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 14:55:57.713] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 14:55:57.671] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 14:53:29.675] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 14:53:29.675] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 14:53:29.619] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 14:50:35.746] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 14:50:35.746] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+java.lang.UnsatisfiedLinkError: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+	at io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(Native Method)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.createSocketWithFallback(ByeDpiCoreBridge.kt:229)
+	at ru.ruflow.v2raytun.vpn.ByeDpiCoreBridge.start(ByeDpiCoreBridge.kt:129)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer(RuFlowVpnService.kt:460)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.startTunnelForServer$default(RuFlowVpnService.kt:434)
+	at ru.ruflow.v2raytun.vpn.RuFlowVpnService.onStartCommand(RuFlowVpnService.kt:321)
+	at android.app.ActivityThread.handleServiceArgs(ActivityThread.java:6087)
+	at android.app.ActivityThread.-$$Nest$mhandleServiceArgs(ActivityThread.java:0)
+	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2768)
+	at android.os.Handler.dispatchMessageImpl(Handler.java:142)
+	at android.os.Handler.dispatchMessage(Handler.java:126)
+	at android.os.Looper.loopOnce(Looper.java:285)
+	at android.os.Looper.loop(Looper.java:390)
+	at android.app.ActivityThread.main(ActivityThread.java:9884)
+	at java.lang.reflect.Method.invoke(Native Method)
+	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:575)
+	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:906)
+[2026-12-07 14:50:35.707] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 14:50:22.953] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+
+--- Recent Timeline (last 60 events) ---
+[2026-12-07 15:18:42.985] [INFO] [VPN] RuFlowVpnService.onDestroy()
+[2026-12-07 15:18:42.973] [INFO] [WATCHDOG] VPN отключён пользователем.
+[2026-12-07 15:18:42.928] [INFO] [CORE] Xray core остановлен (stopLoop)
+[2026-12-07 15:18:42.928] [INFO] [CORE] Xray status(0): Core stopped
+[2026-12-07 15:18:42.927] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:18:42.924] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_STOP (autoStart=false, pool=670)
+[2026-12-07 15:17:12.206] [INFO] [WATCHDOG] Подключён к «🇪🇪 🎮 ⚡️ ⭐️ Эстония #4» (VLESS). В обходе: 57 прил. · TUN + Xray=ОК
+[2026-12-07 15:17:12.204] [INFO] [CORE] Xray core запущен через startLoop(config + tun-in, tunFd=132) [int]
+[2026-12-07 15:17:12.204] [INFO] [CORE] Xray status(0): Started successfully, running
+[2026-12-07 15:17:12.202] [INFO] [CORE] Xray CoreCallbackHandler.startup()
+[2026-12-07 15:17:12.100] [INFO] [VPN] TUN-интерфейс создан (fd=132, mtu=1500, dns=1.1.1.1->xray-dns-out)
+[2026-12-07 15:17:12.089] [INFO] [BYPASS] Split-tunnel применён: обойдено 57 приложений (РФ + Умный дом + Android Auto + свои)
+[2026-12-07 15:17:12.060] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_START (autoStart=false, pool=670)
+[2026-12-07 15:17:12.059] [INFO] [VPN] RuFlowVpnService.onCreate() завершён
+[2026-12-07 15:17:12.051] [INFO] [VPN] Quick Settings (Пауза · запуск VPN): запуск VPN
+[2026-12-07 15:17:06.642] [INFO] [VPN] RuFlowVpnService.onDestroy()
+[2026-12-07 15:17:06.631] [INFO] [WATCHDOG] VPN отключён пользователем.
+[2026-12-07 15:17:06.590] [INFO] [CORE] Xray core остановлен (stopLoop)
+[2026-12-07 15:17:06.589] [INFO] [CORE] Xray status(0): Core stopped
+[2026-12-07 15:17:06.588] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:17:06.584] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_STOP (autoStart=false, pool=670)
+[2026-12-07 15:17:01.302] [INFO] [WATCHDOG] Подключён к «🇪🇪 🎮 ⚡️ ⭐️ Эстония #4» (VLESS). В обходе: 57 прил. · TUN + Xray=ОК
+[2026-12-07 15:17:01.301] [INFO] [CORE] Xray core запущен через startLoop(config + tun-in, tunFd=142) [int]
+[2026-12-07 15:17:01.301] [INFO] [CORE] Xray status(0): Started successfully, running
+[2026-12-07 15:17:01.301] [INFO] [CORE] Xray CoreCallbackHandler.startup()
+[2026-12-07 15:17:01.182] [INFO] [VPN] TUN-интерфейс создан (fd=142, mtu=1500, dns=1.1.1.1->xray-dns-out)
+[2026-12-07 15:17:01.168] [INFO] [BYPASS] Split-tunnel применён: обойдено 57 приложений (РФ + Умный дом + Android Auto + свои)
+[2026-12-07 15:17:01.131] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_START (autoStart=false, pool=670)
+[2026-12-07 15:17:01.126] [INFO] [VPN] Quick Settings (Вкл/Выкл): запуск VPN
+[2026-12-07 15:16:55.009] [INFO] [WATCHDOG] VPN отключён на 10 мин. Автоматическое включение в 15:26.
+[2026-12-07 15:16:54.974] [INFO] [CORE] Xray core остановлен (stopLoop)
+[2026-12-07 15:16:54.973] [INFO] [CORE] Xray status(0): Core stopped
+[2026-12-07 15:16:54.971] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:16:54.968] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_PAUSE_15M (autoStart=false, pool=670)
+[2026-12-07 15:16:54.963] [INFO] [VPN] Quick Settings (Пауза): отключение VPN на 10 мин
+[2026-12-07 15:16:45.135] [INFO] [WATCHDOG] Подключён к «🇪🇪 🎮 ⚡️ ⭐️ Эстония #4» (VLESS). В обходе: 57 прил. · TUN + Xray=ОК
+[2026-12-07 15:16:45.133] [INFO] [CORE] Xray core запущен через startLoop(config + tun-in, tunFd=104) [int]
+[2026-12-07 15:16:45.133] [INFO] [CORE] Xray status(0): Started successfully, running
+[2026-12-07 15:16:45.132] [INFO] [CORE] Xray CoreCallbackHandler.startup()
+[2026-12-07 15:16:45.011] [INFO] [VPN] TUN-интерфейс создан (fd=104, mtu=1500, dns=1.1.1.1->xray-dns-out)
+[2026-12-07 15:16:44.999] [INFO] [BYPASS] Split-tunnel применён: обойдено 57 приложений (РФ + Умный дом + Android Auto + свои)
+[2026-12-07 15:16:44.968] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_START (autoStart=false, pool=670)
+[2026-12-07 15:16:44.967] [INFO] [VPN] RuFlowVpnService.onCreate() завершён
+[2026-12-07 15:16:44.959] [INFO] [VPN] Quick Settings (Вкл/Выкл): запуск VPN
+[2026-12-07 15:16:39.716] [INFO] [VPN] Выбран профиль «🇪🇪 🎮 ⚡️ ⭐️ Эстония #4» (VLESS)
+[2026-12-07 15:16:37.899] [INFO] [VPN] RuFlowVpnService.onDestroy()
+[2026-12-07 15:16:37.886] [INFO] [WATCHDOG] VPN отключён пользователем.
+[2026-12-07 15:16:37.841] [INFO] [CORE] Xray core остановлен (stopLoop)
+[2026-12-07 15:16:37.841] [INFO] [CORE] Xray status(0): Core stopped
+[2026-12-07 15:16:37.841] [WARN] [CORE] Xray CoreCallbackHandler.shutdown()
+[2026-12-07 15:16:37.837] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_STOP (autoStart=false, pool=670)
+[2026-12-07 15:15:43.177] [INFO] [VPN] onStartCommand action=ru.ruflow.v2raytun.ACTION_REFRESH_NOTIFICATION (autoStart=false, pool=670)
+[2026-12-07 15:15:43.174] [INFO] [WATCHDOG] Подключён к «🇷🇺 ByeDPI · Экстренный обход DPI» (ByeDPI TLS-fragment fallback). В обходе: 57 прил. · TUN + Xray=ОК
+[2026-12-07 15:15:43.173] [INFO] [CORE] Xray core запущен через startLoop(config + tun-in, tunFd=132) [int]
+[2026-12-07 15:15:43.173] [INFO] [CORE] Xray status(0): Started successfully, running
+[2026-12-07 15:15:43.172] [INFO] [CORE] Xray CoreCallbackHandler.startup()
+[2026-12-07 15:15:43.077] [INFO] [VPN] TUN-интерфейс создан (fd=132, mtu=1500, dns=1.1.1.1->xray-dns-out)
+[2026-12-07 15:15:43.062] [INFO] [BYPASS] Split-tunnel применён: обойдено 57 приложений (РФ + Умный дом + Android Auto + свои)
+[2026-12-07 15:15:43.036] [WARN] [BYEDPI] Не удалось инициализировать сокет ByeDPI (fd=-1) — переключение на встроенный TLS-fragment fallback
+[2026-12-07 15:15:43.036] [WARN] [BYEDPI] dovecote ByeDpiProxy ошибка: No implementation found for int io.github.dovecoteescapee.byedpi.core.ByeDpiProxy.jniCreateSocketWithCommandLine(java.lang.String[]) (tried Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine and Java_io_github_dovecoteescapee_byedpi_core_ByeDpiProxy_jniCreateSocketWithCommandLine___3Ljava_lang_String_2) - is the library loaded, e.g. System.loadLibrary?
+
+--- Sanitized Active Xray Routing Snapshot ---
+{
+  "log": {
+    "loglevel": "error"
+  },
+  "dns": {
+    "tag": "dns-in",
+    "servers": [
+      {
+        "address": "77.88.8.8",
+        "port": 53,
+        "domains": [
+          "regexp:.*\\.ru$",
+          "regexp:.*\\.xn--p1ai$",
+          "regexp:.*\\.su$",
+          "regexp:.*\\.moscow$",
+          "geosite:category-ru",
+          "domain:gosuslugi.ru",
+          "domain:mos.ru",
+          "domain:avito.ru",
+          "domain:vk.com"
+        ],
+        "skipFallback": true
+      },
+      {
+        "address": "1.1.1.1",
+        "port": 53
+      }
+    ],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {
+      "tag": "tun-in",
+      "port": 0,
+      "protocol": "tun",
+      "settings": {
+        "name": "xray0",
+        "MTU": 1500,
+        "userLevel": 8
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": false
+      }
+    },
+    {
+      "tag": "socks-in",
+      "port": 10808,
+      "listen": "127.0.0.1",
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "31.77.253.134",
+            "port": 443,
+            "users": [
+              {
+                "id": "***REDACTED***",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "level": 8
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "1cd2a4767fbf.j.cloudfront.hls.ttvnw.net",
+          "fingerprint": "edge",
+          "publicKey": "10rVZPoOUP1TlQviIAsQ_jAROX

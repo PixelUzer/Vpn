@@ -92,6 +92,43 @@ jobs:
           ls -lh android-app/app/src/main/jniLibs/*/libbyedpi.so 2>/dev/null || true
           nm -D android-app/app/src/main/jniLibs/arm64-v8a/libbyedpi.so 2>/dev/null | grep -i "ByeDpiProxy" || true
 
+      - name: Download native TG WS Proxy library (valnesfjord/tg-ws-proxy-rs)
+        run: |
+          mkdir -p android-app/app/src/main/jniLibs/arm64-v8a android-app/app/src/main/jniLibs/armeabi-v7a
+          TGWS_TMP="${{ runner.temp }}/tgws-release"
+          mkdir -p "$TGWS_TMP"
+
+          download_and_extract_tgws() {
+            local repo="$1"
+            echo "Fetching latest APK release from $repo..."
+            local apk_url
+            apk_url=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" \
+              | jq -r '([.assets[] | select(.name | endswith(".apk"))] | (map(select(.name | ascii_downcase | contains("universal"))) + map(select(.name | ascii_downcase | contains("arm64"))) + .)[0].browser_download_url) // empty' || true)
+            if [ -z "$apk_url" ]; then
+              echo "No APK asset found in $repo"
+              return 1
+            fi
+            echo "Downloading $apk_url"
+            curl -fL --retry 3 --retry-delay 3 -o "$TGWS_TMP/tgws.apk" "$apk_url" || return 1
+            unzip -o "$TGWS_TMP/tgws.apk" "lib/*/libtg_ws_proxy_jni.so" -d "$TGWS_TMP/extracted" >/dev/null 2>&1 || return 1
+            local copied=0
+            for abi in arm64-v8a armeabi-v7a; do
+              if [ -f "$TGWS_TMP/extracted/lib/$abi/libtg_ws_proxy_jni.so" ]; then
+                cp "$TGWS_TMP/extracted/lib/$abi/libtg_ws_proxy_jni.so" "android-app/app/src/main/jniLibs/$abi/libtg_ws_proxy_jni.so"
+                copied=1
+              fi
+            done
+            [ "$copied" -eq 1 ]
+          }
+
+          if download_and_extract_tgws "valnesfjord/tg-ws-proxy-rs"; then
+            echo "Bundled native libtg_ws_proxy_jni.so from valnesfjord/tg-ws-proxy-rs"
+          else
+            echo "WARNING: Could not fetch libtg_ws_proxy_jni.so — APK will use built-in CF-fronted Kotlin bridge"
+          fi
+
+          ls -lh android-app/app/src/main/jniLibs/*/libtg_ws_proxy_jni.so 2>/dev/null || true
+
       - name: Setup Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
         with:

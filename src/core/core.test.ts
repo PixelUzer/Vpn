@@ -504,13 +504,72 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /TgWsProxyBridge\.setSocketProtector \{ sock -> protect\(sock\) \}/);
   assert.match(vpnServiceContent, /protector = \{ sock -> protect\(sock\) \}/);
 
-  // 3. ByeDPI YouTube QUIC block + direct TCP DNS + 8 proven RU presets
+  // 3. ByeDPI YouTube QUIC block + direct TCP DNS + proven RU YouTube GGC presets + modern Romanvht JNI
   assert.match(xrayConfigContent, /put\("network", "udp"\)/);
-  assert.match(xrayConfigContent, /put\("port", "443"\)/);
+  assert.match(xrayConfigContent, /put\("port", "80,443"\)/);
+  assert.match(xrayConfigContent, /put\("routeOnly", isByeDpi \|\| isTgWsOnly\)/);
   assert.match(xrayConfigContent, /put\("outboundTag", "block"\)/);
   assert.match(xrayConfigContent, /tcp:\/\/8\.8\.8\.8/);
+  assert.match(byeDpiBridgeContent, /YouTube Плеер \(GGC РФ\)/);
   assert.match(byeDpiBridgeContent, /YouTube Авто \(РФ\)/);
   assert.match(byeDpiBridgeContent, /YouTube TLSRec\+Split/);
   assert.match(byeDpiBridgeContent, /Ростелеком \(Fake 6\)/);
   assert.match(byeDpiBridgeContent, /Агрессивный \(4-этап\)/);
+  assert.match(byeDpiBridgeContent, /ROMANVHT_DIRECT/);
+  assert.match(byeDpiBridgeContent, /tryStartModernRomanvht/);
+
+  const byeDpiRomanContent = fs.readFileSync(byeDpiRomanPath, 'utf8');
+  assert.match(byeDpiRomanContent, /external fun jniStartProxy\(args: Array<String>\): Int/);
+  assert.match(byeDpiRomanContent, /external fun jniStopProxy\(\): Int/);
+
+  // 4. TG WS Proxy Wi-Fi flood prevention + valnesfjord/tg-ws-proxy-rs JNI & CF domain fronting
+  const tgWsNativeProxyPath = path.join(
+    root,
+    'android-app/app/src/main/java/io/github/valnesfjord/tgwsproxyrs/NativeProxy.kt'
+  );
+  assert.ok(fs.existsSync(tgWsNativeProxyPath), `Missing NativeProxy.kt: ${tgWsNativeProxyPath}`);
+  const tgWsNativeContent = fs.readFileSync(tgWsNativeProxyPath, 'utf8');
+  assert.match(tgWsContent, /System\.loadLibrary\("tg_ws_proxy_jni"\)/);
+  assert.match(tgWsNativeContent, /external fun nativeStart\(args: String\): String\?/);
+  assert.match(tgWsNativeContent, /external fun nativeStop\(\)/);
+
+  assert.match(tgWsContent, /BUILTIN_CF_DOMAINS/);
+  assert.match(tgWsContent, /deobfuscateCfDomain/);
+  assert.match(tgWsContent, /outboundDialSemaphore = Semaphore\(3\)/);
+  assert.match(tgWsContent, /hostCooldownUntilMs/);
+  assert.match(tgWsContent, /прямой TCP к заблокированным IP отключён для защиты Wi-Fi/);
+  assert.match(proguardContent, /io\.github\.valnesfjord\.tgwsproxyrs\.\*\*/);
+  assert.match(workflowContent, /valnesfjord\/tg-ws-proxy-rs/);
+  assert.match(workflowContent, /libtg_ws_proxy_jni\.so/);
+
+  // 5. 600-config import/export fix (canonicalEndpointKey instead of host:port:name collapse + direct clipboard import)
+  assert.match(subParserContent, /fun canonicalEndpointKey\(rawUri: String\): String/);
+  assert.match(subParserContent, /schemeSplitRegex/);
+  assert.doesNotMatch(subParserContent, /val signature = "\$\{parsed\.protocol\}:\$\{parsed\.host\}:\$\{parsed\.port\}:\$\{parsed\.name\}"/);
+  assert.match(viewModelContent, /fun importFromClipboard/);
+  assert.match(viewModelContent, /SubscriptionParser\.canonicalEndpointKey/);
+  assert.match(mainScreenContent, /Импорт напрямую из буфера \(600\+ без обрезки\)/);
+
+  // Verify 600 configs sharing only 60 host:port:name frontends all parse as 600 distinct servers
+  const lines600: string[] = [];
+  for (let i = 0; i < 600; i++) {
+    const frontIdx = (i % 60) + 1;
+    const uuid = `11111111-2222-3333-4444-${String(i + 1).padStart(12, '0')}`;
+    const sid = (i + 1).toString(16).padStart(8, '0');
+    lines600.push(
+      `vless://${uuid}@cdn-${frontIdx}.example.com:443?security=reality&sni=yahoo.com&sid=${sid}&type=tcp#NL%20Node%20${frontIdx}`
+    );
+  }
+  const parsed600 = parseSubscriptionPayload(lines600.join('\n'), 'sub-600', 'Pool 600');
+  assert.equal(parsed600.length, 600, 'Expected all 600 configs with shared host:port:name to be imported');
+
+  // 6. Quick Settings Tiles real OS VPN transport reconciliation & live polling
+  assert.match(vpnServiceContent, /fun hasActiveSystemVpnTransport\(context: Context\): Boolean/);
+  assert.match(vpnServiceContent, /NetworkCapabilities\.TRANSPORT_VPN/);
+  assert.match(vpnServiceContent, /tunnelEstablishedInProcess/);
+  assert.match(subParserContent, /fun savePersistedConnectionState/);
+  assert.match(subParserContent, /fun loadPersistedConnectionState/);
+  assert.match(qsTilesContent, /delay\(1200L\)/);
+  assert.match(qsTilesContent, /VpnRuntimeState\.hasActiveSystemVpnTransport\(this\)/);
+  assert.match(qsTilesContent, /VpnRuntimeState\.hydrateLightweightForTile\(this\)/);
 });

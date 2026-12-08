@@ -380,6 +380,12 @@ fun MainAppScreen(
             isImporting = isImporting,
             errorText = importStatus,
             onDismiss = { showAddDialog = false },
+            onImportFromClipboard = { name ->
+                viewModel.importFromClipboard(name) { msg ->
+                    showAddDialog = false
+                    coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                }
+            },
             onSubmit = { urlOrConfigs, name ->
                 viewModel.importFromUrlOrText(urlOrConfigs, name) { msg ->
                     showAddDialog = false
@@ -2216,6 +2222,7 @@ private fun AddSubscriptionDialog(
     isImporting: Boolean,
     errorText: String?,
     onDismiss: () -> Unit,
+    onImportFromClipboard: (String) -> Unit,
     onSubmit: (String, String) -> Unit
 ) {
     var inputText by remember { mutableStateOf("") }
@@ -2251,6 +2258,20 @@ private fun AddSubscriptionDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedButton(
+                    onClick = { onImportFromClipboard(groupName) },
+                    enabled = !isImporting,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Импорт напрямую из буфера (600+ без обрезки)", fontSize = 12.sp)
+                }
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
@@ -2264,7 +2285,7 @@ private fun AddSubscriptionDialog(
                     text = if (looksLikeSubscriptionUrl) {
                         "Определена подписка: шапка с трафиком, сроком действия и названием подтянется автоматически. При обновлении дубликаты не создаются."
                     } else {
-                        "Для списка отдельных конфигов сверху отобразится шапка с указанным названием группы."
+                        "Для списка отдельных конфигов сверху отобразится шапка с указанным названием группы. При большом списке (600+ конфигов) используйте кнопку «Импорт напрямую из буфера»."
                     },
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
