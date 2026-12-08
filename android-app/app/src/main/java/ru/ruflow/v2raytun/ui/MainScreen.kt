@@ -214,6 +214,7 @@ fun MainAppScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showAddCustomAppDialog by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
+    var showExportAllDialog by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -425,13 +426,7 @@ fun MainAppScreen(
                         }
                     },
                     onExportAll = {
-                        val count = viewModel.exportAllConfigsToClipboard()
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar(
-                                if (count > 0) "Все конфиги ($count шт.) скопированы в буфер обмена"
-                                else "Нет конфигов для экспорта"
-                            )
-                        }
+                        showExportAllDialog = true
                     },
                     onRequestDeleteAll = { showDeleteAllDialog = true },
                     onOpenImport = { showAddDialog = true },
@@ -553,6 +548,77 @@ fun MainAppScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteAllDialog = false }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+
+    if (showExportAllDialog) {
+        val exportableCount = remember(servers) {
+            servers
+                .filterNot { it.protocol == VpnProtocol.BYEDPI || it.protocol == VpnProtocol.TG_WS_PROXY }
+                .map { it.rawUri.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .size
+        }
+
+        AlertDialog(
+            onDismissRequest = { showExportAllDialog = false },
+            title = { Text("Экспорт всех конфигов ($exportableCount шт.)", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Выберите, как экспортировать все сохранённые конфиги:",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            showExportAllDialog = false
+                            val count = viewModel.exportAllConfigsToClipboard()
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (count > 0) "Все конфиги ($count шт.) скопированы в буфер обмена"
+                                    else "Нет конфигов для экспорта"
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Скопировать в буфер обмена", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showExportAllDialog = false
+                            viewModel.exportAllConfigsToDownloadsTxt { _, msg ->
+                                coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Сохранить .txt файл в Загрузки", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showExportAllDialog = false }) {
                     Text("Отмена")
                 }
             }

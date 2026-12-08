@@ -650,7 +650,7 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /registerDefaultNetworkCallback/);
   assert.match(vpnServiceContent, /reconcileTileStateFast/);
 
-  // 9. Fast 40-worker ping (50/80/120/200ms presets), Material 3 Expressive button shapes, repo rename & security
+  // 9. Honest two-stage Xray ping (50/80/120/200ms presets + fixed 4000ms single-server limit), Export All dialog, Material 3 Expressive button shapes & repo rename
   const autoReconnectPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/VpnAutoReconnectScheduler.kt');
   assert.ok(fs.existsSync(autoReconnectPath), `Missing VpnAutoReconnectScheduler.kt: ${autoReconnectPath}`);
   const autoReconnectContent = fs.readFileSync(autoReconnectPath, 'utf8');
@@ -661,11 +661,16 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(pingerContent, /DEFAULT_PING_MAX_MS = 120/);
   assert.match(pingerContent, /MIN_PING_MAX_MS = 30/);
   assert.match(pingerContent, /MAX_PING_MAX_MS = 1500/);
+  assert.match(pingerContent, /SINGLE_SERVER_FIXED_MAX_MS = 4000/);
   assert.match(pingerContent, /measureFastTcpPingMs/);
-  assert.match(pingerContent, /maxConcurrency: Int = 40/);
+  assert.match(pingerContent, /maxConcurrency: Int = 14/);
+  assert.match(pingerContent, /allowExtendedSingleServerLimit: Boolean = false/);
   assert.match(pingerContent, /suspend fun hasRealInternetConnectivity/);
   assert.match(pingerContent, /FAST_IN_TUNNEL_TEST_URL/);
   assert.match(pingerContent, /withTimeoutOrNull/);
+  assert.match(viewModelContent, /exportAllConfigsToDownloadsTxt/);
+  assert.match(viewModelContent, /MediaStore\.Downloads/);
+  assert.match(viewModelContent, /ServerPinger\.SINGLE_SERVER_FIXED_MAX_MS/);
   assert.match(autoReconnectContent, /BATTERY_SAVER_MIN_MINUTES = 20/);
   assert.match(autoReconnectContent, /AlarmManager/);
   assert.match(autoReconnectContent, /hasRealInternetConnectivity/);
@@ -679,6 +684,9 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(mainScreenContent, /Icons\.Rounded\.PriorityHigh/);
   assert.match(mainScreenContent, /listOf\(50, 80, 120, 200\)/);
   assert.match(mainScreenContent, /PixelUzer\/ekstremistov-net-vpn/);
+  assert.match(mainScreenContent, /showExportAllDialog/);
+  assert.match(mainScreenContent, /Скопировать в буфер обмена/);
+  assert.match(mainScreenContent, /Сохранить \.txt файл в Загрузки/);
   assert.match(mainScreenContent, /Макс\. время ответа сервера \(пинг\)/);
   assert.match(mainScreenContent, /Порог пинга \(30–1500 мс\)/);
   assert.match(mainScreenContent, /Авто-восстановление после ошибки/);

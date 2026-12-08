@@ -3,8 +3,12 @@ package ru.ruflow.v2raytun.ui
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
@@ -46,6 +50,9 @@ import ru.ruflow.v2raytun.vpn.VpnRuntimeState
 import ru.ruflow.v2raytun.vpn.XrayCoreBridge
 import java.io.File
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -258,6 +265,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.onFailure { err ->
             DiagnosticLogger.error(LogCategory.IMPORT, "Ошибка экспорта конфигов в буфер", err)
         }.getOrDefault(0)
+    }
+
+    /**
+     * Saves all regular VPN configs into a `.txt` file directly inside the device's public `Downloads`
+     * folder using Android `MediaStore.Downloads` (no legacy storage permission required on Android 10–16).
+     */
+    fun exportAllConfigsToDownloadsTxt(onResult: (Boolean, String) -> Unit) {
+        val uris = _servers.value
+            .filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+            .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (uris.isEmpty()) {
+            onResult(false, "Нет конфигов для сохранения в файл")
+            return
+        }
+
+        val ctx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val fileName = "ekstremistov_configs_${uris.size}_$timestamp.txt"
+            val payloadBytes = (uris.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8)
+
+            val savedResult = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val resolver = ctx.contentResolver
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("Не удалось создать файл в папке Загрузки")
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        out.write(payloadBytes)
+                        out.flush()
+                    } ?: error("Не удалось открыть поток записи файла")
+
+                    val completeValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(itemUri, completeValues, null, null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        .apply { mkdirs() }
+                    File(downloadsDir, fileName).writeBytes(payloadBytes)
+                }
+                fileName
+            }
+
+            launch(Dispatchers.Main) {
+                savedResult.onSuccess { savedName ->
+                    val msg = "Сохранено ${uris.size} конфигов в Загрузки/$savedName"
+                    DiagnosticLogger.info(LogCategory.IMPORT, msg)
+                    onResult(true, msg)
+                }.onFailure { err ->
+                    val msg = "Ошибка сохранения .txt в Загрузки: ${err.message}"
+                    DiagnosticLogger.error(LogCategory.IMPORT, msg, err)
+                    onResult(false, msg)
+                }
+            }
+        }
     }
 
     fun exportGroupConfigsToClipboard(groupId: String): Int {
@@ -759,7 +830,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val ctx = getApplication<Application>()
-        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(30, 1500)
+        // Individual server check via the small button next to a config always uses a fixed 4000 ms limit
+        val fixedSingleLimitMs = ServerPinger.SINGLE_SERVER_FIXED_MAX_MS
         viewModelScope.launch {
             _pingingServerId.value = server.id
             if (!ServerPinger.hasRealInternetConnectivity(ctx, forceFresh = true)) {
@@ -767,11 +839,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _pingingServerId.value = null
                 return@launch
             }
+            XrayCoreBridge.ensureCoreEnv(ctx)
             val (tested, errMsg) = ServerPinger.pingSingleServerReal(
                 context = ctx,
                 server = server,
-                maxResponseMs = limitMs,
-                skipConnectivityProbe = true
+                maxResponseMs = fixedSingleLimitMs,
+                skipConnectivityProbe = true,
+                verifyThroughXray = true,
+                allowExtendedSingleServerLimit = true
             )
             val updated = applyByeDpiPinning(_servers.value.map { if (it.id == tested.id) tested else it })
             _servers.value = updated
@@ -781,7 +856,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 VpnRuntimeState.setActiveServer(tested)
             }
             val msg = if (tested.status == ServerStatus.HEALTHY) {
-                "«${tested.name}» работает · ${tested.latencyMs} мс (порог ≤ $limitMs мс)"
+                "«${tested.name}» работает · реальный пинг ${tested.latencyMs} мс (лимит одиночной проверки ≤ $fixedSingleLimitMs мс)"
             } else {
                 "«${tested.name}» не прошёл проверку (${errMsg ?: "сбой"})"
             }
@@ -819,17 +894,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            _pingSummary.value = "Быстрый пинг (≤ $limitMs мс): 0 из ${regularSnapshot.size}..."
+            _pingSummary.value = "Реальный Xray-пинг (≤ $limitMs мс): 0 из ${regularSnapshot.size}..."
             DiagnosticLogger.info(
                 LogCategory.PING,
-                "Старт быстрого пинга для ${regularSnapshot.size} серверов (порог ≤ $limitMs мс, 40 потоков)"
+                "Старт двухэтапного реального Xray-пинга для ${regularSnapshot.size} серверов (порог ≤ $limitMs мс)"
             )
             try {
                 val testedRegular = ServerPinger.pingAllServersReal(
                     context = ctx,
                     servers = regularSnapshot,
                     maxResponseMs = limitMs,
-                    maxConcurrency = 40,
+                    maxConcurrency = 14,
                     onProgress = { checked, total, healthy ->
                         _pingSummary.value = "Проверено $checked из $total · рабочих (≤ $limitMs мс): $healthy"
                     }
