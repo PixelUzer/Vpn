@@ -357,8 +357,23 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(manifestContent, /VpnPauseTileService/);
   assert.match(manifestContent, /BIND_QUICK_SETTINGS_TILE/);
 
-  const keystoreB64Path = path.join(root, 'android-app/app/signing/ekstremistov-release.jks.b64');
-  assert.ok(!fs.existsSync(keystoreB64Path), 'Signing keystore must NOT be committed in the repository');
+  // Ensure zero signing keystores, private keys, or secret files exist anywhere in android-app/
+  const forbiddenSecretExt = /\.(jks|keystore|p12|pfx|pem|key|crt|cer|der|pk8|b64)$/i;
+  const walkCheckNoSecrets = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      assert.notEqual(entry.name.toLowerCase(), 'signing', 'Signing directory must not exist in repository');
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkCheckNoSecrets(full);
+      } else {
+        assert.ok(
+          !forbiddenSecretExt.test(entry.name),
+          `Forbidden secret/keystore artifact found in repository: ${full}`
+        );
+      }
+    }
+  };
+  walkCheckNoSecrets(path.join(root, 'android-app'));
 
   const vpnServiceContent = fs.readFileSync(vpnServicePath, 'utf8');
   assert.match(vpnServiceContent, /ACTION_PAUSE_15M/);
@@ -379,9 +394,12 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(workflowContent, /libbyedpi\.so/);
   assert.match(workflowContent, /geoip\.dat/);
   assert.match(workflowContent, /geosite\.dat/);
-  assert.doesNotMatch(workflowContent, /ekstremistov-release\.jks\.b64/);
-  assert.doesNotMatch(workflowContent, /ruflow16amoled/);
+  assert.doesNotMatch(workflowContent, /-storepass\s+/);
+  assert.doesNotMatch(workflowContent, /-keypass\s+/);
+  assert.match(workflowContent, /-storepass:env\s+/);
+  assert.match(workflowContent, /-keypass:env\s+/);
   assert.match(workflowContent, /RUFLOW_KEYSTORE_BASE64/);
+  assert.match(workflowContent, /Clean up temporary signing keystore/);
   assert.match(workflowContent, /publish_v220/);
   assert.match(workflowContent, /gh release create "v2\.2\.0"/);
   assert.match(workflowContent, /ruflowVersionCode/);
@@ -629,15 +647,16 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(vpnServiceContent, /registerDefaultNetworkCallback/);
   assert.match(vpnServiceContent, /reconcileTileStateFast/);
 
-  // 9. v2.2.0 Offline guard, ping threshold (1500ms default), error auto-reconnect (15m / 20m Battery Saver) & security audit
+  // 9. v2.2.0 Offline guard, ping threshold (30..1500ms, 150ms default), error auto-reconnect (15m / 20m Battery Saver) & security audit
   const autoReconnectPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/vpn/VpnAutoReconnectScheduler.kt');
   assert.ok(fs.existsSync(autoReconnectPath), `Missing VpnAutoReconnectScheduler.kt: ${autoReconnectPath}`);
   const autoReconnectContent = fs.readFileSync(autoReconnectPath, 'utf8');
 
-  assert.match(modelsContent, /val pingMaxResponseMs: Int = 1500/);
+  assert.match(modelsContent, /val pingMaxResponseMs: Int = 150/);
   assert.match(modelsContent, /val autoReconnectOnError: Boolean = true/);
   assert.match(modelsContent, /val autoReconnectIntervalMinutes: Int = 15/);
-  assert.match(pingerContent, /DEFAULT_PING_MAX_MS = 1500/);
+  assert.match(pingerContent, /DEFAULT_PING_MAX_MS = 150/);
+  assert.match(pingerContent, /coerceIn\(30, 1500\)/);
   assert.match(pingerContent, /suspend fun hasRealInternetConnectivity/);
   assert.match(pingerContent, /FAST_IN_TUNNEL_TEST_URL/);
   assert.match(pingerContent, /withTimeoutOrNull/);
@@ -648,5 +667,8 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(manifestContent, /VpnAutoReconnectReceiver/);
   assert.match(diagContent, /publicKey\|shortId/);
   assert.match(mainScreenContent, /Макс\. время ответа сервера \(пинг\)/);
+  assert.match(mainScreenContent, /Порог пинга \(30–1500 мс\)/);
   assert.match(mainScreenContent, /Авто-восстановление после ошибки/);
+  assert.match(workflowContent, /PERSISTENT_SECRETS/);
+  assert.match(workflowContent, /GITHUB_STEP_SUMMARY/);
 });

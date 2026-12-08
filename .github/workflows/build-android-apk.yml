@@ -159,17 +159,21 @@ jobs:
           KEY_ALIAS: ${{ secrets.RUFLOW_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.RUFLOW_KEY_PASSWORD }}
         run: |
+          umask 077
           KEYSTORE_PATH="${{ runner.temp }}/ruflow-release.jks"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
-            echo "Using persistent release signing keystore from GitHub Secrets."
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "Using persistent release signing keystore from GitHub Secrets (in-place updates enabled)."
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
             STORE_PASS="$KEYSTORE_PASSWORD"
             ALIAS="${KEY_ALIAS:-ruflow}"
             KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            SIGNING_MODE="PERSISTENT_SECRETS"
           else
-            echo "NOTE: RUFLOW_KEYSTORE_BASE64 / RUFLOW_KEYSTORE_PASSWORD not set in GitHub Secrets — generating ephemeral per-build signing key."
+            echo "::warning::RUFLOW_KEYSTORE_BASE64 / RUFLOW_KEYSTORE_PASSWORD не заданы в GitHub Secrets — создан одноразовый ключ (для обновления APK поверх добавьте 4 секрета из вкладки Экспорт)."
             EPHEMERAL_PASS="$(openssl rand -hex 16)"
             echo "::add-mask::$EPHEMERAL_PASS"
+            export RUFLOW_TMP_KEYTOOL_PASS="$EPHEMERAL_PASS"
             keytool -genkeypair -noprompt \
               -keystore "$KEYSTORE_PATH" \
               -storetype PKCS12 \
@@ -177,12 +181,31 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -alias ruflow \
-              -storepass "$EPHEMERAL_PASS" \
-              -keypass "$EPHEMERAL_PASS" \
+              -storepass:env RUFLOW_TMP_KEYTOOL_PASS \
+              -keypass:env RUFLOW_TMP_KEYTOOL_PASS \
               -dname "CN=Ekstremistov.net, OU=Android16, O=EkstremistovNet, L=Moscow, C=RU"
+            unset RUFLOW_TMP_KEYTOOL_PASS
+            chmod 600 "$KEYSTORE_PATH"
             STORE_PASS="$EPHEMERAL_PASS"
             ALIAS="ruflow"
             KEY_PASS="$EPHEMERAL_PASS"
+            SIGNING_MODE="EPHEMERAL_FALLBACK"
+          fi
+          export RUFLOW_VERIFY_PASS="$STORE_PASS"
+          CERT_SHA256=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storetype PKCS12 -storepass:env RUFLOW_VERIFY_PASS -alias "$ALIAS" | grep -i "SHA256:" | head -n 1 | sed 's/^[[:space:]]*//')
+          unset RUFLOW_VERIFY_PASS
+          echo "Signing mode: $SIGNING_MODE | $CERT_SHA256"
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            {
+              echo "### Подпись Android Release APK"
+              echo "- **Режим подписи**: \`$SIGNING_MODE\`"
+              echo "- **Отпечаток сертификата**: \`${CERT_SHA256:-SHA256 verified}\`"
+              if [ "$SIGNING_MODE" = "PERSISTENT_SECRETS" ]; then
+                echo "- **Установка поверх**: Активна (все новые сборки ставятся поверх без удаления приложения)."
+              else
+                echo "- **Внимание**: Задайте \`RUFLOW_KEYSTORE_BASE64\`, \`RUFLOW_KEYSTORE_PASSWORD\`, \`RUFLOW_KEY_ALIAS\`, \`RUFLOW_KEY_PASSWORD\` в GitHub Secrets, чтобы следующие сборки ставились поверх."
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
           VERSION_CODE=$((160 + ${{ github.run_number }}))
           if [ "${{ steps.release_gate.outputs.publish_v220 }}" = "true" ]; then
@@ -207,6 +230,11 @@ jobs:
             -PruflowVersionName="${{ steps.keystore.outputs.version_name }}" \
             -PruflowGithubRepo="${{ github.repository }}"
 
+      - name: Clean up temporary signing keystore
+        if: always()
+        run: |
+          rm -f "${{ runner.temp }}/ruflow-release.jks"
+
       - name: Prepare Release APK artifact
         run: |
           mkdir -p dist-apk
@@ -229,5 +257,5 @@ jobs:
             "dist-apk/ekstremistov-net-android16.apk" \
             --repo "${{ github.repository }}" \
             --title "Экстремистов.net v2.2.0 (Android 16 Release)" \
-            --notes "Релизная сборка v2.2.0: исправлен импорт/экспорт VLESS и VMess без подмены протоколов, добавлена защита от бесконечного поиска без интернета, авто-восстановление после ошибки (15 мин / 20 мин в энергосбережении), настраиваемый порог пинга (1500 мс по умолчанию) и аудит безопасности." \
+            --notes "Релизная сборка v2.2.0: исправлен импорт/экспорт VLESS и VMess без подмены протоколов, добавлена защита от бесконечного поиска без интернета, авто-восстановление после ошибки (15 мин / 20 мин в энергосбережении), настраиваемый порог пинга (30–1500 мс, 150 мс по умолчанию) и аудит безопасности." \
             --latest

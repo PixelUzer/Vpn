@@ -1953,7 +1953,7 @@ private fun WatchdogSettingsTab(
             var pingThresholdInput by remember(settings.pingMaxResponseMs) {
                 mutableStateOf(settings.pingMaxResponseMs.toString())
             }
-            val pingPresets = listOf(800, 1500, 2500, 4000)
+            val pingPresets = listOf(80, 150, 500, 1500)
 
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -1997,7 +1997,7 @@ private fun WatchdogSettingsTab(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Сервер считается рабочим и попадает в автосмену, если отвечает быстрее заданного порога (по умолчанию 1500 мс).",
+                        text = "Сервер считается рабочим и попадает в автосмену, если отвечает быстрее заданного порога (диапазон 30–1500 мс, по умолчанию 150 мс).",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -2027,7 +2027,7 @@ private fun WatchdogSettingsTab(
                             onValueChange = { value ->
                                 pingThresholdInput = value.filter { it.isDigit() }.take(4)
                             },
-                            label = { Text("Порог пинга (500–5000 мс)", fontSize = 12.sp) },
+                            label = { Text("Порог пинга (30–1500 мс)", fontSize = 12.sp) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
@@ -2035,7 +2035,7 @@ private fun WatchdogSettingsTab(
                         )
                         Button(
                             onClick = {
-                                val parsed = pingThresholdInput.toIntOrNull()?.coerceIn(500, 5000)
+                                val parsed = pingThresholdInput.toIntOrNull()?.coerceIn(30, 1500)
                                 if (parsed != null) {
                                     pingThresholdInput = parsed.toString()
                                     onUpdateSettings(settings.copy(pingMaxResponseMs = parsed))

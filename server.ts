@@ -1,11 +1,17 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createZipArchive } from './src/core/zipBuilder.ts';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,7 +64,11 @@ function isPrivateOrBlockedIp(ip: string): boolean {
 }
 
 async function resolvePublicIp(hostname: string): Promise<{ ip: string; family: number }> {
-  const lower = hostname.trim().toLowerCase();
+  const rawLower = hostname.trim().toLowerCase();
+  const lower =
+    rawLower.startsWith('[') && rawLower.endsWith(']')
+      ? rawLower.slice(1, -1)
+      : rawLower;
   if (!lower || lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal')) {
     throw new Error('Локальные и внутренние адреса запрещены');
   }
@@ -114,7 +124,19 @@ function probeTcpSocket(ip: string, port: number, timeoutMs = 3000): Promise<{ r
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '512kb' }));
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  // In-memory sliding-window rate limiter for CPU-intensive RSA keystore generation
+  const keystoreRateHits = new Map<string, number[]>();
+  const KEYSTORE_RATE_WINDOW_MS = 60_000;
+  const KEYSTORE_RATE_MAX_REQUESTS = 5;
 
   // Real TCP latency probe for Telegram, Google, or user server hosts (SSRF-hardened)
   app.post('/api/probe', async (req, res) => {
@@ -193,6 +215,7 @@ async function startServer() {
           return res.status(413).json({ error: 'Файл подписки превышает лимит 2 МБ' });
         }
 
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         return res.json({
           content: text,
           byteLength: Buffer.byteLength(text, 'utf8'),
@@ -244,6 +267,8 @@ async function startServer() {
         const lower = name.toLowerCase();
         return (
           lower === 'local.properties' ||
+          lower === 'google-services.json' ||
+          lower.startsWith('service-account') ||
           lower.startsWith('.env') ||
           lower.endsWith('.jks') ||
           lower.endsWith('.keystore') ||
@@ -251,6 +276,10 @@ async function startServer() {
           lower.endsWith('.pfx') ||
           lower.endsWith('.pem') ||
           lower.endsWith('.key') ||
+          lower.endsWith('.crt') ||
+          lower.endsWith('.cer') ||
+          lower.endsWith('.der') ||
+          lower.endsWith('.pk8') ||
           lower.endsWith('.b64')
         );
       };
@@ -280,6 +309,100 @@ async function startServer() {
       return res.json({ count: files.length, files });
     } catch {
       return res.status(500).json({ error: 'Не удалось прочитать файлы Android-проекта' });
+    }
+  });
+
+  // Generate a personal persistent PKCS12 Android signing keystore in-memory/tmp for GitHub Secrets
+  // so every future APK build installs directly over the previous version without uninstalling.
+  app.post('/api/generate-keystore', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (keystoreRateHits.get(clientIp) || []).filter(
+      (ts) => now - ts < KEYSTORE_RATE_WINDOW_MS
+    );
+    if (recent.length >= KEYSTORE_RATE_MAX_REQUESTS) {
+      keystoreRateHits.set(clientIp, recent);
+      return res.status(429).json({
+        error: 'Слишком много запросов на генерацию ключа. Повторите через минуту.',
+      });
+    }
+    recent.push(now);
+    keystoreRateHits.set(clientIp, recent);
+    if (keystoreRateHits.size > 256) {
+      for (const [k, hits] of keystoreRateHits.entries()) {
+        if (hits.every((ts) => now - ts >= KEYSTORE_RATE_WINDOW_MS)) {
+          keystoreRateHits.delete(k);
+        }
+      }
+    }
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ruflow-ks-'));
+    try {
+      const keyPath = path.join(tmpDir, 'private.key');
+      const certPath = path.join(tmpDir, 'cert.pem');
+      const p12Path = path.join(tmpDir, 'release.p12');
+      const passFilePath = path.join(tmpDir, 'pass.txt');
+
+      const password = crypto.randomBytes(16).toString('hex');
+      const alias = 'ruflow';
+      await fs.writeFile(passFilePath, password, { encoding: 'utf8', mode: 0o600 });
+
+      await execFileAsync('openssl', [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '10000',
+        '-subj',
+        '/CN=Ekstremistov.net/OU=Android16/O=EkstremistovNet/L=Moscow/C=RU',
+      ]);
+
+      await execFileAsync('openssl', [
+        'pkcs12',
+        '-export',
+        '-in',
+        certPath,
+        '-inkey',
+        keyPath,
+        '-out',
+        p12Path,
+        '-name',
+        alias,
+        '-passout',
+        `file:${passFilePath}`,
+      ]);
+
+      const { stdout: fpOut } = await execFileAsync('openssl', [
+        'x509',
+        '-in',
+        certPath,
+        '-noout',
+        '-fingerprint',
+        '-sha256',
+      ]);
+
+      const p12Buffer = await fs.readFile(p12Path);
+      const keystoreBase64 = p12Buffer.toString('base64');
+      const sha256Fingerprint = fpOut.trim().replace(/^.*Fingerprint=/i, '');
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      return res.json({
+        keystoreBase64,
+        keystorePassword: password,
+        keyAlias: alias,
+        keyPassword: password,
+        sha256Fingerprint,
+      });
+    } catch {
+      return res.status(500).json({ error: 'Не удалось сгенерировать ключ подписи PKCS12' });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 

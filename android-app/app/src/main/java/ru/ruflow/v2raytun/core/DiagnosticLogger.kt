@@ -231,15 +231,26 @@ object DiagnosticLogger {
         if (!activeConfigPreview.isNullOrBlank()) {
             sb.appendLine()
             sb.appendLine("--- Sanitized Active Xray Routing Snapshot ---")
-            val sanitized = activeConfigPreview
-                .replace(
-                    Regex("\"(id|password|auth|publicKey|shortId|pinnedPeerCertSha256)\"\\s*:\\s*\"[^\"]+\""),
-                    "\"$1\": \"***REDACTED***\""
-                )
-            sb.appendLine(sanitized.take(2000))
+            sb.appendLine(redactSensitiveContent(activeConfigPreview).take(2000))
         }
 
-        return sb.toString()
+        return redactSensitiveContent(sb.toString())
+    }
+
+    private fun redactSensitiveContent(raw: String): String {
+        return raw
+            .replace(
+                Regex("\"(id|password|auth|publicKey|shortId|pinnedPeerCertSha256|token|secret)\"\\s*:\\s*\"[^\"]+\""),
+                "\"$1\": \"***REDACTED***\""
+            )
+            .replace(
+                Regex("\\b(vless|vmess|trojan|ss|hysteria2|hy2)://[^\\s\"']+"),
+                "$1://***REDACTED***"
+            )
+            .replace(
+                Regex("(?i)(Authorization\\s*:\\s*Bearer\\s+|(password|token|secret|api_key)\\s*=\\s*)[^\\s&\"']+"),
+                "$1***REDACTED***"
+            )
     }
 
     private fun writeRecord(

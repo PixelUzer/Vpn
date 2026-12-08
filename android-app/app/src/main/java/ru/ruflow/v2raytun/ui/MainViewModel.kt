@@ -547,7 +547,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateWatchdogSettings(settings: WatchdogSettings) {
         val prev = _watchdogSettings.value
         val sanitized = settings.copy(
-            pingMaxResponseMs = settings.pingMaxResponseMs.coerceIn(500, 5000),
+            pingMaxResponseMs = settings.pingMaxResponseMs.coerceIn(30, 1500),
             autoReconnectIntervalMinutes = settings.autoReconnectIntervalMinutes.coerceIn(5, 120),
             pauseDurationMinutes = settings.pauseDurationMinutes.coerceIn(1, 720),
             byeDpiCmdArgs = settings.byeDpiCmdArgs.trim().ifBlank { ByeDpiCoreBridge.DEFAULT_ARGS },
@@ -759,7 +759,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val ctx = getApplication<Application>()
-        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(500, 5000)
+        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(30, 1500)
         viewModelScope.launch {
             _pingingServerId.value = server.id
             if (!ServerPinger.hasRealInternetConnectivity(ctx, forceFresh = true)) {
@@ -805,7 +805,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val ctx = getApplication<Application>()
-        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(500, 5000)
+        val limitMs = _watchdogSettings.value.pingMaxResponseMs.coerceIn(30, 1500)
 
         pingJob = viewModelScope.launch {
             _isPinging.value = true

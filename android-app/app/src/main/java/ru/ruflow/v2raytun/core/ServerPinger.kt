@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 object ServerPinger {
 
-    const val DEFAULT_PING_MAX_MS = 1500
+    const val DEFAULT_PING_MAX_MS = 150
 
     // Plain HTTP 204 inside the already-encrypted VPN tunnel avoids redundant nested TLS handshake latency
     // (+400..900ms) while still 100% verifying real end-to-end exit-node internet proxying.
@@ -166,7 +166,7 @@ object ServerPinger {
         testUrl: String = FAST_IN_TUNNEL_TEST_URL,
         skipConnectivityProbe: Boolean = false
     ): Pair<VpnServer, String?> = withContext(Dispatchers.IO) {
-        val effectiveLimitMs = maxResponseMs.coerceIn(500, 5000)
+        val effectiveLimitMs = maxResponseMs.coerceIn(30, 1500)
 
         if (!skipConnectivityProbe && !hasRealInternetConnectivity(context)) {
             return@withContext server.copy(
@@ -282,7 +282,7 @@ object ServerPinger {
         maxConcurrency: Int = 8,
         onProgress: (checked: Int, total: Int, healthy: Int) -> Unit = { _, _, _ -> }
     ): List<VpnServer> = coroutineScope {
-        val effectiveLimitMs = maxResponseMs.coerceIn(500, 5000)
+        val effectiveLimitMs = maxResponseMs.coerceIn(30, 1500)
 
         if (!hasRealInternetConnectivity(context, forceFresh = true)) {
             DiagnosticLogger.warn(

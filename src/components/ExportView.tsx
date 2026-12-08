@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, Check, Download, FolderGit2, FileCode2, Smartphone } from 'lucide-react';
+import { Copy, Check, Download, FolderGit2, FileCode2, Smartphone, KeyRound, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import {
   generateAndroid16BuildSpec,
   generateSingBoxConfig,
@@ -22,6 +22,14 @@ interface AndroidProjectFile {
   content: string;
 }
 
+interface GeneratedKeystoreBundle {
+  keystoreBase64: string;
+  keystorePassword: string;
+  keyAlias: string;
+  keyPassword: string;
+  sha256Fingerprint: string;
+}
+
 type ExportFormat = 'github-apk' | 'xray' | 'singbox' | 'watchdog' | 'packages';
 
 export const ExportView: React.FC<ExportViewProps> = ({
@@ -36,6 +44,11 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const [projectFiles, setProjectFiles] = useState<AndroidProjectFile[]>([]);
   const [selectedFilePath, setSelectedFilePath] = useState<string>('.github/workflows/build-android-apk.yml');
   const [loadingFiles, setLoadingFiles] = useState(false);
+  const [keystoreBundle, setKeystoreBundle] = useState<GeneratedKeystoreBundle | null>(null);
+  const [generatingKeystore, setGeneratingKeystore] = useState(false);
+  const [keystoreError, setKeystoreError] = useState<string | null>(null);
+  const [showKeystorePass, setShowKeystorePass] = useState(false);
+  const [copiedSecretKey, setCopiedSecretKey] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -148,6 +161,34 @@ export const ExportView: React.FC<ExportViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleGenerateKeystore = async () => {
+    setGeneratingKeystore(true);
+    setKeystoreError(null);
+    try {
+      const res = await fetch('/api/generate-keystore', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data?.keystoreBase64) {
+        setKeystoreError(data?.error || 'Ошибка генерации ключа подписи');
+        return;
+      }
+      setKeystoreBundle(data as GeneratedKeystoreBundle);
+    } catch {
+      setKeystoreError('Не удалось связаться с генератором ключа');
+    } finally {
+      setGeneratingKeystore(false);
+    }
+  };
+
+  const handleCopySecret = async (secretName: string, secretValue: string) => {
+    try {
+      await navigator.clipboard.writeText(secretValue);
+      setCopiedSecretKey(secretName);
+      setTimeout(() => setCopiedSecretKey(null), 1800);
+    } catch {
+      // Ignore clipboard restriction
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Native Android 16 (2dust/v2rayNG) + GitHub Actions APK Build Banner */}
@@ -199,11 +240,10 @@ export const ExportView: React.FC<ExportViewProps> = ({
           </div>
           <div className="space-y-1">
             <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 amoled:text-zinc-100">
-              2. Actions подтянет libv2ray.aar и соберёт APK
+              2. Добавьте постоянный ключ в GitHub Secrets
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 amoled:text-zinc-400 leading-relaxed">
-              Скачиваются <span className="font-mono">libv2ray.aar</span>, <span className="font-mono">geoip.dat</span>,{' '}
-              <span className="font-mono">geosite.dat</span> и Android 16 SDK (API 36), после чего собирается подписанный APK.
+              Сгенерируйте личный ключ ниже и один раз вставьте 4 секрета в GitHub — тогда все следующие APK будут ставиться <strong>поверх без удаления</strong>.
             </p>
           </div>
           <div className="space-y-1">
@@ -211,9 +251,123 @@ export const ExportView: React.FC<ExportViewProps> = ({
               3. Разовый релиз v2.2.0 и Artifacts
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400 amoled:text-zinc-400 leading-relaxed">
-              При первой сборке <span className="font-mono">v2.2.0</span> автоматически опубликуется в <strong>GitHub Releases</strong> (только один раз), а все следующие сборки будут сохраняться в <strong>Actions → Artifacts</strong>. Ключ подписи задаётся через <strong>GitHub Secrets</strong>.
+              При первой сборке <span className="font-mono">v2.2.0</span> автоматически опубликуется в <strong>GitHub Releases</strong> (только один раз), а все следующие сборки будут сохраняться в <strong>Actions → Artifacts</strong>.
             </p>
           </div>
+        </div>
+
+        {/* Persistent APK Signing Key Generator for GitHub Secrets (Over-the-top updates without uninstalling) */}
+        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 amoled:border-zinc-900 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 max-w-2xl">
+              <KeyRound className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-0.5">
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 amoled:text-white">
+                  Постоянная подпись APK (чтобы обновления всегда ставились поверх)
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 amoled:text-zinc-400">
+                  Сгенерируйте персональный ключ PKCS12 (не хранится в коде и удаляется с сервера сразу после выдачи) и добавьте его в{' '}
+                  <span className="font-mono">GitHub → Settings → Secrets and variables → Actions → New repository secret</span>.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleGenerateKeystore}
+              disabled={generatingKeystore}
+              data-testid="generate-keystore-btn"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800/70 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${generatingKeystore ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>{keystoreBundle ? 'Сгенерировать новый ключ' : 'Сгенерировать ключ подписи'}</span>
+            </button>
+          </div>
+
+          {keystoreError && (
+            <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">{keystoreError}</p>
+          )}
+
+          {keystoreBundle && (
+            <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 amoled:bg-black border border-slate-200 dark:border-slate-800 amoled:border-zinc-900 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  SHA-256 отпечаток сертификата:{' '}
+                  <span className="font-mono text-[11px] text-slate-900 dark:text-slate-200 break-all">
+                    {keystoreBundle.sha256Fingerprint}
+                  </span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowKeystorePass((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                >
+                  {showKeystorePass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  <span>{showKeystorePass ? 'Скрыть пароль' : 'Показать пароль'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {[
+                  {
+                    name: 'RUFLOW_KEYSTORE_BASE64',
+                    value: keystoreBundle.keystoreBase64,
+                    preview: `${keystoreBundle.keystoreBase64.slice(0, 28)}... (${keystoreBundle.keystoreBase64.length} симв.)`,
+                  },
+                  {
+                    name: 'RUFLOW_KEYSTORE_PASSWORD',
+                    value: keystoreBundle.keystorePassword,
+                    preview: showKeystorePass ? keystoreBundle.keystorePassword : '••••••••••••••••••••••••••••••••',
+                  },
+                  {
+                    name: 'RUFLOW_KEY_ALIAS',
+                    value: keystoreBundle.keyAlias,
+                    preview: keystoreBundle.keyAlias,
+                  },
+                  {
+                    name: 'RUFLOW_KEY_PASSWORD',
+                    value: keystoreBundle.keyPassword,
+                    preview: showKeystorePass ? keystoreBundle.keyPassword : '••••••••••••••••••••••••••••••••',
+                  },
+                ].map((sec) => (
+                  <div
+                    key={sec.name}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white dark:bg-slate-900 amoled:bg-[#09090b] border border-slate-200 dark:border-slate-800"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                        {sec.name}
+                      </p>
+                      <p className="font-mono text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                        {sec.preview}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopySecret(sec.name, sec.value)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-md shrink-0 transition-colors"
+                    >
+                      {copiedSecretKey === sec.name ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Скопировано</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Копировать</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <p className="text-[11px] text-amber-700 dark:text-amber-400 leading-relaxed">
+                Важно: самый первый APK, собранный после добавления этих 4 секретов, установите один раз начисто (удалив старую сборку с временной подписью). Все следующие версии будут ставиться поверх автоматически!
+              </p>
+            </div>
+          )}
         </div>
       </section>
 

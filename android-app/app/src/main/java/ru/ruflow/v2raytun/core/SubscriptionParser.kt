@@ -644,7 +644,7 @@ object SubscriptionParser {
                 put("intervalSec", settings.intervalSec)
                 put("failureThreshold", settings.failureThreshold)
                 put("timeoutMs", settings.timeoutMs)
-                put("pingMaxResponseMs", settings.pingMaxResponseMs.coerceIn(500, 5000))
+                put("pingMaxResponseMs", settings.pingMaxResponseMs.coerceIn(30, 1500))
                 put("autoDisconnectWhenEmpty", settings.autoDisconnectWhenEmpty)
                 put("autoReconnectOnError", settings.autoReconnectOnError)
                 put("autoReconnectIntervalMinutes", settings.autoReconnectIntervalMinutes.coerceIn(5, 120))
@@ -692,7 +692,7 @@ object SubscriptionParser {
                 intervalSec = obj.optInt("intervalSec", 30).coerceIn(10, 300),
                 failureThreshold = obj.optInt("failureThreshold", 2).coerceIn(1, 10),
                 timeoutMs = obj.optInt("timeoutMs", 2500).coerceIn(500, 15000),
-                pingMaxResponseMs = obj.optInt("pingMaxResponseMs", 1500).coerceIn(500, 5000),
+                pingMaxResponseMs = obj.optInt("pingMaxResponseMs", 150).coerceIn(30, 1500),
                 autoDisconnectWhenEmpty = obj.optBoolean("autoDisconnectWhenEmpty", true),
                 autoReconnectOnError = obj.optBoolean("autoReconnectOnError", true),
                 autoReconnectIntervalMinutes = obj.optInt("autoReconnectIntervalMinutes", 15).coerceIn(5, 120),

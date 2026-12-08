@@ -2,11 +2,11 @@
 
 Нативный Android-клиент **экстремистов.net** на базе архитектуры **`2dust/v2rayNG`** и открытого ядра **`2dust/AndroidLibXrayLite` (`libv2ray.aar`)**, выполненный в стиле **v2rayNG + Material 3 + True Dark AMOLED (`#000000`)** с автоматической сборкой готового `.apk` на **GitHub Actions**.
 
-## Как получить готовый APK с GitHub (2 шага)
+## Как получить готовый APK с GitHub (3 шага)
 
 1. Выгрузите этот репозиторий на GitHub (кнопка синхронизации с GitHub или загрузка скачанного ZIP-архива).
-2. GitHub Actions (`.github/workflows/build-android-apk.yml`) автоматически скачает актуальное ядро `libv2ray.aar` (`2dust/AndroidLibXrayLite`), базы `geoip.dat` / `geosite.dat`, соберёт и подпишет APK под **Android 16 (API 36)**.
-3. Заберите готовый файл **`ekstremistov-net-android16.apk`** в разделе **Releases** (`android16-latest`) или **Actions → Artifacts**.
+2. Для постоянной подписи (чтобы обновления APK всегда ставились **поверх** без удаления данных) добавьте 4 секрета в **Settings → Secrets and variables → Actions**: `RUFLOW_KEYSTORE_BASE64`, `RUFLOW_KEYSTORE_PASSWORD`, `RUFLOW_KEY_ALIAS`, `RUFLOW_KEY_PASSWORD` (их можно сгенерировать на вкладке **Экспорт** в веб-интерфейсе). **Никогда не загружайте файлы `.jks` / `.p12` / `.b64` в код репозитория.**
+3. GitHub Actions (`.github/workflows/build-android-apk.yml`) автоматически скачает открытые компоненты (`libv2ray.aar`, `geoip.dat`, `geosite.dat`, `libbyedpi.so`, `libtg_ws_proxy_jni.so`), соберёт и подпишет Release APK под **Android 16 (API 36)** — заберите `ekstremistov-net-android16.apk` в **Actions → Artifacts** (или **Releases** для релиза `v2.2.0`).
 
 ## Управление из уведомления
 

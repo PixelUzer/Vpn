@@ -968,7 +968,7 @@ class RuFlowVpnService : VpnService() {
         }
 
         val deprioritizeRu = settings.deprioritizeRussiaInFailover
-        val pingLimitMs = settings.pingMaxResponseMs.coerceIn(500, 5000)
+        val pingLimitMs = settings.pingMaxResponseMs.coerceIn(30, 1500)
         VpnRuntimeState.addLog(
             "warning",
             "$reason — ищу рабочий конфиг (порог пинга ≤ $pingLimitMs мс" +
