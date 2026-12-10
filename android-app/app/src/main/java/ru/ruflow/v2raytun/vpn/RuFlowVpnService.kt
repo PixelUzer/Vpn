@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -26,6 +27,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -321,6 +323,7 @@ class RuFlowVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var watchdogJob: Job? = null
+    private var failoverJob: Job? = null
     private var pauseJob: Job? = null
     private var bootStartJob: Job? = null
     private var pausedServer: VpnServer? = null
@@ -331,6 +334,7 @@ class RuFlowVpnService : VpnService() {
     private val watchdogWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private var powerReceiverRegistered = false
     private var networkCallbackRegistered = false
+    private var physicalNetworkCallbackRegistered = false
 
     private val powerStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -351,6 +355,28 @@ class RuFlowVpnService : VpnService() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             watchdogWakeChannel.trySend(Unit)
+        }
+    }
+
+    // Explicitly track underlying non-VPN Wi-Fi/Cellular networks on Android 16/17 so connectivity
+    // verification never relies solely on deprecated ConnectivityManager.allNetworks.
+    private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            ServerPinger.updateTrackedPhysicalNetwork(network)
+            watchdogWakeChannel.trySend(Unit)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                ServerPinger.updateTrackedPhysicalNetwork(network)
+            }
+        }
+
+        override fun onLost(network: Network) {
+            ServerPinger.updateTrackedPhysicalNetwork(null)
         }
     }
 
@@ -379,11 +405,21 @@ class RuFlowVpnService : VpnService() {
                 powerReceiverRegistered = true
             }
         }
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (!networkCallbackRegistered) {
             runCatching {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 cm?.registerDefaultNetworkCallback(networkCallback)
                 networkCallbackRegistered = true
+            }
+        }
+        if (!physicalNetworkCallbackRegistered) {
+            runCatching {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                cm?.registerNetworkCallback(request, physicalNetworkCallback)
+                physicalNetworkCallbackRegistered = true
             }
         }
     }
@@ -393,13 +429,16 @@ class RuFlowVpnService : VpnService() {
             runCatching { unregisterReceiver(powerStateReceiver) }
             powerReceiverRegistered = false
         }
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         if (networkCallbackRegistered) {
-            runCatching {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                cm?.unregisterNetworkCallback(networkCallback)
-            }
+            runCatching { cm?.unregisterNetworkCallback(networkCallback) }
             networkCallbackRegistered = false
         }
+        if (physicalNetworkCallbackRegistered) {
+            runCatching { cm?.unregisterNetworkCallback(physicalNetworkCallback) }
+            physicalNetworkCallbackRegistered = false
+        }
+        ServerPinger.updateTrackedPhysicalNetwork(null)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -418,12 +457,16 @@ class RuFlowVpnService : VpnService() {
         when (action) {
             ACTION_STOP -> {
                 bootStartJob?.cancel()
+                failoverJob?.cancel()
+                failoverJob = null
                 VpnAutoReconnectScheduler.cancel(this)
                 stopVpnInternal("VPN отключён пользователем.", isOutageCutoff = false)
                 return START_NOT_STICKY
             }
             ACTION_PAUSE_15M -> {
                 bootStartJob?.cancel()
+                failoverJob?.cancel()
+                failoverJob = null
                 VpnAutoReconnectScheduler.cancel(this)
                 pauseVpnForConfiguredDuration()
                 return START_STICKY
@@ -433,16 +476,18 @@ class RuFlowVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_SWITCH_NEXT -> {
-                serviceScope.launch {
-                    val current = VpnRuntimeState.activeServer.value
-                    if (current != null) failedIdsInSession.add(current.id)
-                    attemptFailoverSwitch("Ручной тест автопереключения")
-                }
+                val current = VpnRuntimeState.activeServer.value
+                if (current != null) failedIdsInSession.add(current.id)
+                triggerFailoverAsync("Ручной тест автопереключения")
                 return START_STICKY
             }
             ACTION_AUTO_RECONNECT -> {
                 cancelPauseTimer()
                 bootStartJob?.cancel()
+                failoverJob?.cancel()
+                failoverJob = null
+                watchdogJob?.cancel()
+                watchdogJob = null
                 VpnAutoReconnectScheduler.cancel(this)
                 failedIdsInSession.clear()
 
@@ -459,7 +504,7 @@ class RuFlowVpnService : VpnService() {
                         text = "Проверяю интернет и ищу рабочий сервер"
                     )
                 )
-                bootStartJob = serviceScope.launch {
+                failoverJob = serviceScope.launch {
                     if (!ServerPinger.hasRealInternetConnectivity(this@RuFlowVpnService, forceFresh = true)) {
                         stopVpnInternal(
                             "Авто-восстановление: на устройстве нет рабочего интернета.",
@@ -474,6 +519,10 @@ class RuFlowVpnService : VpnService() {
             else -> {
                 cancelPauseTimer()
                 bootStartJob?.cancel()
+                failoverJob?.cancel()
+                failoverJob = null
+                watchdogJob?.cancel()
+                watchdogJob = null
                 VpnAutoReconnectScheduler.cancel(this)
                 failedIdsInSession.clear()
                 VpnRuntimeState.setCutoffMessage(null)
@@ -538,8 +587,11 @@ class RuFlowVpnService : VpnService() {
         DiagnosticLogger.info(LogCategory.VPN, "RuFlowVpnService.onDestroy()")
         unregisterPowerAndNetworkCallbacks()
         bootStartJob?.cancel()
+        failoverJob?.cancel()
+        failoverJob = null
         cancelPauseTimer()
         watchdogJob?.cancel()
+        watchdogJob = null
         watchdogWakeChannel.close()
         XrayCoreBridge.stopCore()
         ByeDpiCoreBridge.stop()
@@ -630,8 +682,16 @@ class RuFlowVpnService : VpnService() {
         }
     }
 
-    private fun startTunnelForServer(server: VpnServer, startWatchdog: Boolean = true): Boolean {
+    private fun startTunnelForServer(
+        server: VpnServer,
+        startWatchdog: Boolean = true,
+        stopServiceOnCoreFailure: Boolean = true
+    ): Boolean {
         try {
+            // Stop Watchdog BEFORE tearing down Xray core so in-flight measureDelay probes
+            // never race with stopLoop() ("core instance is nil").
+            watchdogJob?.cancel()
+            watchdogJob = null
             cancelPauseTimer()
             pausedServer = server
             VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING, this)
@@ -732,14 +792,18 @@ class RuFlowVpnService : VpnService() {
                 ByeDpiCoreBridge.stop()
                 TgWsProxyBridge.stop()
                 VpnRuntimeState.tunnelEstablishedInProcess = false
+                runCatching { vpnInterface?.close() }
+                vpnInterface = null
                 DiagnosticLogger.error(
                     LogCategory.CORE,
                     "Xray core не стартовал для «${server.name}». Проверьте вкладку «Логи»."
                 )
-                stopVpnInternal(
-                    "Не удалось запустить ядро Xray для «${server.name}». Подробности на вкладке «Логи».",
-                    isOutageCutoff = true
-                )
+                if (stopServiceOnCoreFailure) {
+                    stopVpnInternal(
+                        "Не удалось запустить ядро Xray для «${server.name}». Подробности на вкладке «Логи».",
+                        isOutageCutoff = true
+                    )
+                }
                 return false
             }
 
@@ -812,6 +876,30 @@ class RuFlowVpnService : VpnService() {
         }
     }
 
+    private fun updateServerInPool(updated: VpnServer, persist: Boolean = false) {
+        val currentPool = VpnRuntimeState.serverPool
+        if (currentPool.isEmpty()) return
+        val nextPool = currentPool.map { if (it.id == updated.id) updated else it }
+        VpnRuntimeState.serverPool = nextPool
+        if (persist) {
+            runCatching {
+                val regular = nextPool.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+                if (regular.isNotEmpty()) {
+                    SubscriptionParser.saveServers(this, regular)
+                }
+            }
+        }
+    }
+
+    private fun triggerFailoverAsync(reason: String) {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        failoverJob?.cancel()
+        failoverJob = serviceScope.launch {
+            attemptFailoverSwitch(reason)
+        }
+    }
+
     private fun startWatchdogLoop(server: VpnServer) {
         watchdogJob?.cancel()
         val settings = VpnRuntimeState.watchdogSettings
@@ -821,12 +909,13 @@ class RuFlowVpnService : VpnService() {
             var consecutiveFailures = 0
             var loggedOfflineWait = false
             // Brief warm-up delay so Xray TUN + TLS/Reality/Hysteria2 handshake settles before first check
-            delay(5000L)
+            delay(3500L)
 
             while (isActive) {
                 val liveSettings = VpnRuntimeState.watchdogSettings
                 if (!liveSettings.enabled) break
                 val active = VpnRuntimeState.activeServer.value ?: break
+                val failureThreshold = liveSettings.failureThreshold.coerceIn(1, 5)
                 val screenOn = isDeviceScreenInteractive()
 
                 // Deep battery optimization #1: Respect Android Doze mode!
@@ -885,14 +974,14 @@ class RuFlowVpnService : VpnService() {
                         active.telegramOk != tgOk ||
                         active.googleOk != ggOk
                     if (stateChanged || latencyChangedSignificantly) {
-                        VpnRuntimeState.setActiveServer(
-                            active.copy(
-                                latencyMs = nextLatency,
-                                status = ServerStatus.HEALTHY,
-                                telegramOk = tgOk,
-                                googleOk = ggOk
-                            )
+                        val refreshed = active.copy(
+                            latencyMs = nextLatency,
+                            status = ServerStatus.HEALTHY,
+                            telegramOk = tgOk,
+                            googleOk = ggOk
                         )
+                        VpnRuntimeState.setActiveServer(refreshed)
+                        updateServerInPool(refreshed, persist = false)
                     }
                 } else {
                     // Before blaming the VPN server or scanning 600 servers, verify device internet is actually alive!
@@ -917,24 +1006,38 @@ class RuFlowVpnService : VpnService() {
                     if (active.protocol == VpnProtocol.BYEDPI) {
                         DiagnosticLogger.warn(
                             LogCategory.BYEDPI,
-                            "Сбой проверки ByeDPI ($consecutiveFailures/${liveSettings.failureThreshold}): TG=${if (tgOk) "ОК" else "СБОЙ"}, Google=${if (ggOk) "ОК" else "СБОЙ"}"
+                            "Сбой проверки ByeDPI ($consecutiveFailures/$failureThreshold): TG=${if (tgOk) "ОК" else "СБОЙ"}, Google=${if (ggOk) "ОК" else "СБОЙ"}"
                         )
                     } else if (active.protocol == VpnProtocol.TG_WS_PROXY) {
                         DiagnosticLogger.warn(
                             LogCategory.TG_WS,
-                            "Сбой проверки TG WS Proxy ($consecutiveFailures/${liveSettings.failureThreshold}): Telegram WebSocket недоступен"
+                            "Сбой проверки TG WS Proxy ($consecutiveFailures/$failureThreshold): Telegram WebSocket недоступен"
                         )
                     }
                     VpnRuntimeState.addLog(
                         "warning",
-                        "Сбой проверки через туннель «${active.name}» ($consecutiveFailures/${liveSettings.failureThreshold}): " +
+                        "Сбой проверки через туннель «${active.name}» ($consecutiveFailures/$failureThreshold): " +
                             "TG=${if (tgOk) "ОК" else "СБОЙ"}, Google=${if (ggOk) "ОК" else "СБОЙ"}"
                     )
-                    if (consecutiveFailures >= liveSettings.failureThreshold) {
+                    if (consecutiveFailures >= failureThreshold) {
                         failedIdsInSession.add(active.id)
-                        attemptFailoverSwitch("Нет ответа через «${active.name}»")
+                        updateServerInPool(
+                            active.copy(
+                                latencyMs = null,
+                                status = ServerStatus.FAILED,
+                                telegramOk = tgOk,
+                                googleOk = ggOk
+                            ),
+                            persist = false
+                        )
+                        triggerFailoverAsync("Нет ответа через «${active.name}»")
                         break
                     }
+
+                    // Fast confirmation retry (3s) after the first failure instead of waiting a full 30-480s cycle,
+                    // so a dead VPN server switches over quickly while the user is actively trying to browse!
+                    sleepOrWakeWatchdog(3_000L)
+                    continue
                 }
 
                 // Deep battery optimization #3: Event-driven adaptive cadence!
@@ -955,6 +1058,8 @@ class RuFlowVpnService : VpnService() {
     }
 
     private suspend fun attemptFailoverSwitch(reason: String) {
+        watchdogJob?.cancel()
+        watchdogJob = null
         VpnRuntimeState.hydrateFromStorage(this)
         VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING, this)
         val settings = VpnRuntimeState.watchdogSettings
@@ -968,36 +1073,51 @@ class RuFlowVpnService : VpnService() {
         }
 
         val deprioritizeRu = settings.deprioritizeRussiaInFailover
-        val pingLimitMs = settings.pingMaxResponseMs.coerceIn(30, 1500)
-        VpnRuntimeState.addLog(
-            "warning",
-            "$reason — ищу рабочий конфиг (порог пинга ≤ $pingLimitMs мс" +
-                if (deprioritizeRu) ", серверы РФ в конце)..." else ")..."
+        val pingLimitMs = settings.pingMaxResponseMs.coerceIn(
+            ServerPinger.MIN_PING_MAX_MS,
+            ServerPinger.MAX_PING_MAX_MS
         )
 
-        // Phase 1: Try regular VPN servers first in parallel batches of 4 (never emergency engines while VPN works)
-        val rawCandidates = VpnRuntimeState.serverPool
+        // Two-tier failover pool:
+        // Tier 1: Healthy & Untested regular servers (sorted fastest first, RU last if deprioritizeRu)
+        // Tier 2: Previously FAILED servers (in case they recovered since the last check)
+        val allRegularCandidates = VpnRuntimeState.serverPool
             .filter {
                 !VpnRuntimeState.isEmergencyProtocol(it.protocol) &&
-                    it.id !in failedIdsInSession &&
-                    it.status != ServerStatus.FAILED
+                    it.id !in failedIdsInSession
             }
 
-        // If deprioritizeRussiaInFailover is enabled, move Russia/Moscow servers to the very bottom as last resort
-        // WITHOUT modifying the user's main pinged server list order!
-        val candidates = if (deprioritizeRu) {
-            rawCandidates.sortedWith(
-                compareBy<VpnServer> { RuBypassEngine.isRussiaServer(it) }
-                    .thenBy { it.latencyMs ?: Int.MAX_VALUE }
-            )
+        val serverComparator = if (deprioritizeRu) {
+            compareBy<VpnServer> { RuBypassEngine.isRussiaServer(it) }
+                .thenBy { it.latencyMs ?: Int.MAX_VALUE }
         } else {
-            rawCandidates.sortedBy { it.latencyMs ?: Int.MAX_VALUE }
+            compareBy<VpnServer> { it.latencyMs ?: Int.MAX_VALUE }
         }
+
+        val primaryCandidates = allRegularCandidates
+            .filter { it.status != ServerStatus.FAILED }
+            .sortedWith(serverComparator)
+        val fallbackCandidates = allRegularCandidates
+            .filter { it.status == ServerStatus.FAILED }
+            .sortedWith(serverComparator)
+        val candidates = primaryCandidates + fallbackCandidates
+
+        VpnRuntimeState.addLog(
+            "warning",
+            "$reason — ищу рабочий конфиг (пинг ≤ $pingLimitMs мс, кандидатов: ${candidates.size}" +
+                if (deprioritizeRu) ", РФ в конце)..." else ")..."
+        )
+        updateStatusNotification(
+            title = "Экстремистов.net · Автопереключение...",
+            text = "Ищу рабочий сервер ≤ $pingLimitMs мс (${candidates.size} в списке)"
+        )
 
         val batches = candidates.chunked(8)
         for ((batchIdx, batch) in batches.withIndex()) {
+            if (!currentCoroutineContext().isActive) return
+
             // Re-verify real internet connectivity periodically so a sudden mobile outage aborts immediately
-            if (batchIdx > 0 && batchIdx % 2 == 0) {
+            if (batchIdx > 0 && batchIdx % 3 == 0) {
                 if (!ServerPinger.hasRealInternetConnectivity(this, forceFresh = true)) {
                     val offlineCutoff = "Интернет на устройстве пропал во время поиска — перебор серверов остановлен."
                     DiagnosticLogger.warn(LogCategory.WATCHDOG, offlineCutoff)
@@ -1014,11 +1134,14 @@ class RuFlowVpnService : VpnService() {
                             server = candidate,
                             maxResponseMs = pingLimitMs,
                             skipConnectivityProbe = true,
-                            verifyThroughXray = true
+                            verifyThroughXray = true,
+                            allowExtendedSingleServerLimit = false
                         ).first
                     }
                 }.awaitAll()
             }
+
+            if (!currentCoroutineContext().isActive) return
 
             val bestHealthy = batchResults
                 .filter { it.status == ServerStatus.HEALTHY }
@@ -1034,8 +1157,14 @@ class RuFlowVpnService : VpnService() {
                     "success",
                     "Автопереключение на рабочий сервер «${bestHealthy.name}»$ruNote (${bestHealthy.latencyMs} мс)."
                 )
-                startTunnelForServer(bestHealthy)
-                return
+                updateServerInPool(bestHealthy, persist = true)
+                val started = startTunnelForServer(bestHealthy, stopServiceOnCoreFailure = false)
+                if (started) {
+                    return
+                } else {
+                    failedIdsInSession.add(bestHealthy.id)
+                    VpnRuntimeState.setConnectionState(ConnectionState.SWITCHING, this)
+                }
             } else {
                 batchResults.forEach { failedIdsInSession.add(it.id) }
             }
@@ -1190,6 +1319,8 @@ class RuFlowVpnService : VpnService() {
     private fun stopVpnInternal(message: String, isOutageCutoff: Boolean) {
         bootStartJob?.cancel()
         bootStartJob = null
+        failoverJob?.cancel()
+        failoverJob = null
         cancelPauseTimer()
         watchdogJob?.cancel()
         watchdogJob = null

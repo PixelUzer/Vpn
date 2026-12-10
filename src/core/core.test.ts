@@ -692,4 +692,33 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(mainScreenContent, /Авто-восстановление после ошибки/);
   assert.match(workflowContent, /PERSISTENT_SECRETS/);
   assert.match(workflowContent, /GITHUB_STEP_SUMMARY/);
+
+  // 10. Watchdog failover reliability & race-condition regression checks
+  const xrayBridgeContent = fs.readFileSync(xrayBridgePath, 'utf8');
+  assert.match(xrayBridgeContent, /@Volatile\s+private var activeController/);
+
+  // Never coerce null measureRealDelay failures into positive 1L fake latency!
+  assert.doesNotMatch(pingerContent, /ggDeferred\?\.await\(\)\s*\?:\s*1L/);
+  assert.doesNotMatch(pingerContent, /tgDeferred\?\.await\(\)\s*\?:\s*1L/);
+  assert.match(pingerContent, /WATCHDOG_PROBE_TIMEOUT_MS/);
+  assert.doesNotMatch(pingerContent, /FAILOVER_PING_MAX_MS/);
+  assert.match(pingerContent, /updateTrackedPhysicalNetwork/);
+  assert.match(pingerContent, /NET_CAPABILITY_VALIDATED/);
+
+  // Watchdog cancels before Xray stopCore, retries fast (3s) after first failure, tracks non-VPN physical net,
+  // and failover strictly respects configured pingMaxResponseMs from settings
+  assert.match(vpnServiceContent, /physicalNetworkCallback/);
+  assert.match(vpnServiceContent, /NET_CAPABILITY_NOT_VPN/);
+  assert.match(vpnServiceContent, /private var failoverJob: Job\? = null/);
+  assert.match(vpnServiceContent, /triggerFailoverAsync/);
+  assert.match(vpnServiceContent, /sleepOrWakeWatchdog\(3_000L\)/);
+  assert.doesNotMatch(vpnServiceContent, /FAILOVER_PING_MAX_MS/);
+  assert.match(vpnServiceContent, /maxResponseMs = pingLimitMs/);
+  assert.match(vpnServiceContent, /val candidates = primaryCandidates \+ fallbackCandidates/);
+  assert.match(vpnServiceContent, /stopServiceOnCoreFailure: Boolean = true/);
+  const startTunnelBlock = vpnServiceContent.slice(
+    vpnServiceContent.indexOf('private fun startTunnelForServer('),
+    vpnServiceContent.indexOf('XrayCoreBridge.stopCore()', vpnServiceContent.indexOf('private fun startTunnelForServer('))
+  );
+  assert.match(startTunnelBlock, /watchdogJob\?\.cancel\(\)/);
 });

@@ -13,7 +13,9 @@ import java.lang.reflect.Proxy
  */
 object XrayCoreBridge {
 
+    @Volatile
     private var activeController: Any? = null
+    @Volatile
     private var coreEnvInitialized = false
     private var lastConfigJson: String? = null
 

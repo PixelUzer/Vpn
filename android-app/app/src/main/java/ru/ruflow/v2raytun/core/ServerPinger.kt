@@ -31,6 +31,8 @@ object ServerPinger {
     const val MAX_PING_MAX_MS = 1500
     const val SINGLE_SERVER_FIXED_MAX_MS = 4000
 
+    private const val WATCHDOG_PROBE_TIMEOUT_MS = 9_000L
+
     // Plain HTTP 204 inside the already-encrypted VPN tunnel avoids redundant nested TLS handshake latency
     // while 100% verifying real end-to-end exit-node internet proxying (not fake local CDN/ISP TCP SYN-ACKs).
     private const val FAST_IN_TUNNEL_TEST_URL = "http://cp.cloudflare.com/generate_204"
@@ -43,6 +45,13 @@ object ServerPinger {
 
     @Volatile
     private var lastVerifiedOnlineAtMs: Long = 0L
+
+    @Volatile
+    private var trackedPhysicalNetwork: Network? = null
+
+    fun updateTrackedPhysicalNetwork(network: Network?) {
+        trackedPhysicalNetwork = network
+    }
 
     // Direct upstream endpoints (both RU and global) to distinguish "dead mobile data / Wi-Fi without internet"
     // from "ISP blocked foreign VPN server while device internet itself works".
@@ -76,39 +85,65 @@ object ServerPinger {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    private fun isUsablePhysicalNetwork(caps: NetworkCapabilities?, requireValidated: Boolean): Boolean {
+        if (caps == null) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        if (requireValidated && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return false
+        return true
+    }
+
     /**
      * Finds a real underlying (non-VPN) Android Network interface so direct connectivity checks
-     * and TCP pre-filters bypass any active/broken VPN tunnel.
+     * and TCP pre-filters bypass any active/broken VPN tunnel — preferring VALIDATED Wi-Fi/Cellular
+     * networks over secondary/IMS interfaces on Android 16/17.
      */
     private fun findUnderlyingPhysicalNetwork(cm: ConnectivityManager): Network? {
+        val tracked = trackedPhysicalNetwork
+        if (tracked != null) {
+            val caps = runCatching { cm.getNetworkCapabilities(tracked) }.getOrNull()
+            if (isUsablePhysicalNetwork(caps, requireValidated = true)) {
+                return tracked
+            }
+        }
+
         val active = cm.activeNetwork
         if (active != null) {
             val caps = cm.getNetworkCapabilities(active)
-            if (caps != null &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            ) {
+            if (isUsablePhysicalNetwork(caps, requireValidated = true)) {
                 return active
             }
         }
+
+        var unvalidatedFallback: Network? = if (tracked != null &&
+            isUsablePhysicalNetwork(runCatching { cm.getNetworkCapabilities(tracked) }.getOrNull(), requireValidated = false)
+        ) {
+            tracked
+        } else null
+
         @Suppress("DEPRECATION")
         for (net in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(net) ?: continue
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            ) {
+            if (isUsablePhysicalNetwork(caps, requireValidated = true)) {
                 return net
             }
+            if (unvalidatedFallback == null && isUsablePhysicalNetwork(caps, requireValidated = false)) {
+                unvalidatedFallback = net
+            }
         }
-        return null
+
+        if (active != null && isUsablePhysicalNetwork(cm.getNetworkCapabilities(active), requireValidated = false)) {
+            return active
+        }
+        return unvalidatedFallback
     }
 
     /**
      * Two-tier real internet connectivity verification:
      * 1. Instant OS check (interface + INTERNET capability).
      * 2. Fast parallel direct TCP reachability probe (1.4s max) across RU + global endpoints bound
-     *    to the physical network, preventing endless 600-server searches when mobile data is dead
-     *    or Wi-Fi has no upstream internet.
+     *    to the physical network, with direct socket fallback (app is excluded via addDisallowedApplication)
+     *    so Wi-Fi/LTE handoffs never falsely report "offline" on Android 16/17.
      */
     suspend fun hasRealInternetConnectivity(
         context: Context,
@@ -148,6 +183,32 @@ object ServerPinger {
             }
             withTimeoutOrNull(1600L) {
                 jobs.awaitAll()
+            }
+        }
+
+        // If bound physicalNet handle was stale during Wi-Fi <-> cellular handoff, verify once via default
+        // socket (safe because RuFlowVpnService excludes our own packageName from the VPN TUN).
+        if (!anyReachable.get() && physicalNet != null) {
+            coroutineScope {
+                val fallbackProbes = listOf("77.88.8.8" to 53, "1.1.1.1" to 443)
+                val fallbackJobs = fallbackProbes.map { (host, port) ->
+                    async(Dispatchers.IO) {
+                        if (anyReachable.get()) return@async true
+                        val reachable = runCatching {
+                            Socket().use { s ->
+                                s.connect(InetSocketAddress(host, port), 1200)
+                                true
+                            }
+                        }.getOrDefault(false)
+                        if (reachable) {
+                            anyReachable.set(true)
+                        }
+                        reachable
+                    }
+                }
+                withTimeoutOrNull(1400L) {
+                    fallbackJobs.awaitAll()
+                }
             }
         }
 
@@ -354,28 +415,39 @@ object ServerPinger {
 
     /**
      * Real Watchdog health check through the running Xray core (`measureDelay`).
-     * Probes Google and Telegram IN PARALLEL through the active VPN tunnel to cut cellular
-     * radio active time (`RRC_CONNECTED` tail energy) in half on every Watchdog cycle.
+     * Probes Google and Telegram IN PARALLEL through the active VPN tunnel with a strict timeout.
+     * IMPORTANT: Never coerce null probe errors to positive ms — null means the tunnel FAILED!
      */
     suspend fun probeActiveTunnelTelegramAndGoogle(
         checkTelegram: Boolean,
         checkGoogle: Boolean
     ): WatchdogProbeResult = coroutineScope {
-        val ggDeferred = if (checkGoogle) {
-            async(Dispatchers.IO) { XrayCoreBridge.measureRealDelay(REAL_TEST_URL) }
+        val effectiveCheckGoogle = checkGoogle || !checkTelegram
+        val effectiveCheckTelegram = checkTelegram
+
+        val ggDeferred = if (effectiveCheckGoogle) {
+            async(Dispatchers.IO) {
+                withTimeoutOrNull(WATCHDOG_PROBE_TIMEOUT_MS) {
+                    XrayCoreBridge.measureRealDelay(REAL_TEST_URL)
+                }
+            }
         } else null
-        val tgDeferred = if (checkTelegram) {
-            async(Dispatchers.IO) { XrayCoreBridge.measureRealDelay(TELEGRAM_TEST_URL) }
+        val tgDeferred = if (effectiveCheckTelegram) {
+            async(Dispatchers.IO) {
+                withTimeoutOrNull(WATCHDOG_PROBE_TIMEOUT_MS) {
+                    XrayCoreBridge.measureRealDelay(TELEGRAM_TEST_URL)
+                }
+            }
         } else null
 
-        val ggDelay = ggDeferred?.await() ?: 1L
-        val tgDelay = tgDeferred?.await() ?: 1L
+        val ggDelay: Long? = if (effectiveCheckGoogle) ggDeferred?.await() else null
+        val tgDelay: Long? = if (effectiveCheckTelegram) tgDeferred?.await() else null
 
-        val ggOk = !checkGoogle || (ggDelay != null && ggDelay > 0)
-        val tgOk = !checkTelegram || (tgDelay != null && tgDelay > 0)
+        val ggOk = !effectiveCheckGoogle || (ggDelay != null && ggDelay > 0L)
+        val tgOk = !effectiveCheckTelegram || (tgDelay != null && tgDelay > 0L)
         val samples = listOfNotNull(
-            if (checkGoogle) ggDelay?.toInt() else null,
-            if (checkTelegram) tgDelay?.toInt() else null
+            if (effectiveCheckGoogle) ggDelay?.toInt() else null,
+            if (effectiveCheckTelegram) tgDelay?.toInt() else null
         ).filter { it > 0 }
 
         WatchdogProbeResult(
