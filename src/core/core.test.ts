@@ -721,4 +721,10 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
     vpnServiceContent.indexOf('XrayCoreBridge.stopCore()', vpnServiceContent.indexOf('private fun startTunnelForServer('))
   );
   assert.match(startTunnelBlock, /watchdogJob\?\.cancel\(\)/);
+
+  // 11. Direct .txt file import via Android SAF OpenDocument
+  assert.match(viewModelContent, /fun importFromTxtFile\(uri: Uri, groupName: String, onDone: \(String\) -> Unit\)/);
+  assert.match(viewModelContent, /resolveDocumentDisplayName/);
+  assert.match(mainScreenContent, /ActivityResultContracts\.OpenDocument/);
+  assert.match(mainScreenContent, /Импорт из \.txt файла/);
 });

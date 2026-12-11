@@ -1,5 +1,8 @@
 package ru.ruflow.v2raytun.ui
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -53,6 +56,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -511,6 +515,12 @@ fun MainAppScreen(
             onDismiss = { showAddDialog = false },
             onImportFromClipboard = { name ->
                 viewModel.importFromClipboard(name) { msg ->
+                    showAddDialog = false
+                    coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                }
+            },
+            onImportFromTxtFile = { uri, name ->
+                viewModel.importFromTxtFile(uri, name) { msg ->
                     showAddDialog = false
                     coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
                 }
@@ -2887,10 +2897,19 @@ private fun AddSubscriptionDialog(
     errorText: String?,
     onDismiss: () -> Unit,
     onImportFromClipboard: (String) -> Unit,
+    onImportFromTxtFile: (Uri, String) -> Unit,
     onSubmit: (String, String) -> Unit
 ) {
     var inputText by remember { mutableStateOf("") }
     var groupName by remember { mutableStateOf("") }
+
+    val txtFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onImportFromTxtFile(uri, groupName)
+        }
+    }
 
     val looksLikeSubscriptionUrl = remember(inputText) {
         val t = inputText.trim()
@@ -2914,7 +2933,7 @@ private fun AddSubscriptionDialog(
                     placeholder = {
                         Text(
                             if (looksLikeSubscriptionUrl) "Подтянется из шапки подписки"
-                            else "Например: Мои конфиги",
+                            else "Например: Мои конфиги (или имя .txt)",
                             fontSize = 13.sp
                         )
                     },
@@ -2922,6 +2941,24 @@ private fun AddSubscriptionDialog(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedButton(
+                    onClick = {
+                        txtFilePicker.launch(
+                            arrayOf("text/plain", "text/*", "application/octet-stream")
+                        )
+                    },
+                    enabled = !isImporting,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.UploadFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Импорт из .txt файла", fontSize = 12.sp)
+                }
                 OutlinedButton(
                     onClick = { onImportFromClipboard(groupName) },
                     enabled = !isImporting,
@@ -2949,7 +2986,7 @@ private fun AddSubscriptionDialog(
                     text = if (looksLikeSubscriptionUrl) {
                         "Определена подписка: шапка с трафиком, сроком действия и названием подтянется автоматически. При обновлении дубликаты не создаются."
                     } else {
-                        "Для списка отдельных конфигов сверху отобразится шапка с указанным названием группы. При большом списке (600+ конфигов) используйте кнопку «Импорт напрямую из буфера»."
+                        "Можно выбрать .txt файл с конфигами или вставить их из буфера. Если название группы не указано, при импорте из файла оно возьмётся из имени .txt."
                     },
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

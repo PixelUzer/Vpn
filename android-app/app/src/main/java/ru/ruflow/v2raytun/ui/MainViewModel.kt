@@ -6,9 +6,11 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
@@ -20,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.ruflow.v2raytun.BuildConfig
 import ru.ruflow.v2raytun.core.AppUpdateManager
 import ru.ruflow.v2raytun.core.DiagnosticLogger
@@ -1109,6 +1112,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         importFromUrlOrText(fullText, groupName, onDone)
+    }
+
+    fun importFromTxtFile(uri: Uri, groupName: String, onDone: (String) -> Unit) {
+        viewModelScope.launch {
+            _isImporting.value = true
+            _importStatus.value = null
+            val readResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val ctx = getApplication<Application>()
+                    val displayName = resolveDocumentDisplayName(ctx, uri)
+                    val maxBytes = 5 * 1024 * 1024
+                    val text = ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        val buffer = ByteArray(16 * 1024)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                error("Файл слишком большой (максимум 5 МБ)")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: error("Не удалось открыть выбранный файл")
+                    val cleanText = text.removePrefix("\uFEFF").trim()
+                    val derivedName = displayName
+                        ?.substringBeforeLast('.')
+                        ?.trim()
+                        .orEmpty()
+                    cleanText to derivedName
+                }
+            }
+            readResult.onFailure { err ->
+                _isImporting.value = false
+                val msg = "Ошибка чтения файла: ${err.message ?: err.javaClass.simpleName}"
+                _importStatus.value = msg
+                DiagnosticLogger.warn(LogCategory.IMPORT, msg)
+            }.onSuccess { (cleanText, derivedName) ->
+                if (cleanText.isEmpty()) {
+                    _isImporting.value = false
+                    _importStatus.value = "Выбранный файл пуст"
+                    return@onSuccess
+                }
+                val effectiveGroupName = groupName.trim().ifEmpty { derivedName }
+                importFromUrlOrText(cleanText, effectiveGroupName, onDone)
+            }
+        }
+    }
+
+    private fun resolveDocumentDisplayName(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
     fun clearImportStatus() {
