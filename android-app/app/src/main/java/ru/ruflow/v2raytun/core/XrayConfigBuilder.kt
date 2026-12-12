@@ -650,10 +650,6 @@ object XrayConfigBuilder {
     private fun buildHysteria2Outbound(server: VpnServer): JSONObject {
         val (auth, query) = extractUserInfoAndQuery(server.rawUri)
         val sni = query["sni"]?.ifBlank { query["peer"] }?.ifBlank { server.host } ?: server.host
-        val allowInsecure = query["insecure"] == "1" ||
-            query["insecure"]?.equals("true", ignoreCase = true) == true ||
-            query["allowInsecure"] == "1" ||
-            query["allowInsecure"]?.equals("true", ignoreCase = true) == true
 
         val alpnRaw = query["alpn"].orEmpty()
         val alpnList = if (alpnRaw.isNotBlank()) {
@@ -671,14 +667,17 @@ object XrayConfigBuilder {
             ?: authorityPortRange.orEmpty()
         val upMbps = normalizeBandwidth(query["upmbps"]?.trim().orEmpty())
         val downMbps = normalizeBandwidth(query["downmbps"]?.trim().orEmpty())
-        val pinSha256 = query["pinSHA256"]?.trim()?.replace(":", "")?.lowercase().orEmpty()
+        val pinSha256 = (query["pinSHA256"] ?: query["pcs"])?.trim()?.replace(":", "")?.lowercase().orEmpty()
+        val verifyPeerByName = query["vcn"]?.trim().orEmpty()
 
         val tlsSettings = JSONObject().apply {
             if (sni.isNotBlank()) put("serverName", sni)
-            put("allowInsecure", allowInsecure)
             put("alpn", JSONArray(alpnList))
             if (pinSha256.isNotEmpty()) {
                 put("pinnedPeerCertSha256", pinSha256)
+            }
+            if (verifyPeerByName.isNotEmpty()) {
+                put("verifyPeerCertByName", verifyPeerByName)
             }
         }
 
@@ -800,10 +799,14 @@ object XrayConfigBuilder {
                             val sni = query["sni"]?.ifBlank { query["host"] }?.ifBlank { fallbackHost } ?: fallbackHost
                             if (sni.isNotBlank()) put("serverName", sni)
                             put("fingerprint", query["fp"]?.ifBlank { "chrome" } ?: "chrome")
-                            val allowInsecure = query["allowInsecure"] == "1" ||
-                                query["allowInsecure"]?.equals("true", ignoreCase = true) == true ||
-                                query["insecure"] == "1"
-                            put("allowInsecure", allowInsecure)
+                            val pinSha256 = (query["pcs"] ?: query["pinSHA256"])?.trim()?.replace(":", "")?.lowercase().orEmpty()
+                            if (pinSha256.isNotEmpty()) {
+                                put("pinnedPeerCertSha256", pinSha256)
+                            }
+                            val verifyPeerByName = query["vcn"]?.trim().orEmpty()
+                            if (verifyPeerByName.isNotEmpty()) {
+                                put("verifyPeerCertByName", verifyPeerByName)
+                            }
                             val alpnRaw = query["alpn"].orEmpty()
                             if (alpnRaw.isNotBlank()) {
                                 put("alpn", JSONArray(alpnRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }))

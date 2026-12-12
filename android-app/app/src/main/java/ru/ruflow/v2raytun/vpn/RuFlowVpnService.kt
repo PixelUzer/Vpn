@@ -451,13 +451,27 @@ class RuFlowVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val isSystemAutoStart = intent == null || intent.action == SERVICE_INTERFACE
+        val action = if (isSystemAutoStart) ACTION_START else (intent?.action ?: ACTION_START)
+
+        // Android 8–17 strict FGS contract: whenever ContextCompat.startForegroundService() is called
+        // (ACTION_START, ACTION_AUTO_RECONNECT, ACTION_PAUSE_15M), Service.startForeground() MUST be
+        // called before ANY early stopSelf()/stopVpnInternal() (e.g. offline device or empty server pool),
+        // otherwise Android throws ForegroundServiceDidNotStartInTimeException.
+        if (action == ACTION_START || action == ACTION_AUTO_RECONNECT || action == ACTION_PAUSE_15M) {
+            startForegroundCompat(
+                buildStatusNotification(
+                    title = "Экстремистов.net",
+                    text = "Инициализация VPN-сервиса..."
+                )
+            )
+        }
+
         // Hydrate only when needed (avoid redundant PackageManager scans on reconnect)
         if (VpnRuntimeState.serverPool.isEmpty() || VpnRuntimeState.bypassedPackages.isEmpty()) {
             VpnRuntimeState.hydrateFromStorage(this)
         }
 
-        val isSystemAutoStart = intent == null || intent.action == SERVICE_INTERFACE
-        val action = if (isSystemAutoStart) ACTION_START else (intent?.action ?: ACTION_START)
         DiagnosticLogger.info(
             LogCategory.VPN,
             "onStartCommand action=$action (autoStart=$isSystemAutoStart, pool=${VpnRuntimeState.serverPool.size})"
@@ -502,6 +516,7 @@ class RuFlowVpnService : VpnService() {
 
                 val settings = VpnRuntimeState.watchdogSettings
                 if (!settings.autoReconnectOnError) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -626,7 +641,9 @@ class RuFlowVpnService : VpnService() {
         VpnRuntimeState.tunnelEstablishedInProcess = false
         runCatching { vpnInterface?.close() }
         vpnInterface = null
-        VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
+        if (VpnRuntimeState.connectionState.value != ConnectionState.FAILED_CUTOFF) {
+            VpnRuntimeState.setConnectionState(ConnectionState.DISCONNECTED, this)
+        }
         serviceScope.cancel()
         DiagnosticLogger.flushPendingNow()
         super.onDestroy()

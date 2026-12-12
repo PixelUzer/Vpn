@@ -192,12 +192,12 @@ private object RoundedTriangleShape : Shape {
         val w = size.width
         val h = size.height
         val v0x = w * 0.50f
-        val v0y = h * 0.08f
-        val v1x = w * 0.94f
-        val v1y = h * 0.86f
-        val v2x = w * 0.06f
-        val v2y = h * 0.86f
-        val corner = 0.21f
+        val v0y = h * 0.00f
+        val v1x = w * 1.00f
+        val v1y = h * 0.96f
+        val v2x = w * 0.00f
+        val v2y = h * 0.96f
+        val corner = 0.15f
 
         fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
@@ -1056,15 +1056,19 @@ private fun HomeServersTab(
                 ) {
                     val activeShape: Shape = if (isErrorTriangle) RoundedTriangleShape else EightLeafCloverShape
                     val activeRotation = if (isErrorTriangle) 0f else cloverRotation.value
+                    val haloWidth = if (isErrorTriangle) 252.dp else 210.dp
+                    val haloHeight = if (isErrorTriangle) 232.dp else 210.dp
+                    val buttonWidth = if (isErrorTriangle) 230.dp else 190.dp
+                    val buttonHeight = if (isErrorTriangle) 210.dp else 190.dp
 
                     Box(
-                        modifier = Modifier.size(210.dp),
+                        modifier = Modifier.size(width = haloWidth, height = haloHeight),
                         contentAlignment = Alignment.Center
                     ) {
                         // Outer soft halo in matching Material 3 Expressive shape
                         Box(
                             modifier = Modifier
-                                .size(210.dp)
+                                .size(width = haloWidth, height = haloHeight)
                                 .graphicsLayer {
                                     rotationZ = if (isErrorTriangle) 0f else -activeRotation * 0.45f
                                 }
@@ -1075,7 +1079,7 @@ private fun HomeServersTab(
                         // Rotating (or frozen) main expressive button surface
                         Box(
                             modifier = Modifier
-                                .size(190.dp)
+                                .size(width = buttonWidth, height = buttonHeight)
                                 .graphicsLayer {
                                     rotationZ = activeRotation
                                 }
@@ -1089,12 +1093,12 @@ private fun HomeServersTab(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                             modifier = Modifier
-                                .size(190.dp)
+                                .size(width = buttonWidth, height = buttonHeight)
                                 .padding(
-                                    top = if (isErrorTriangle) 42.dp else 0.dp,
-                                    bottom = if (isErrorTriangle) 14.dp else 0.dp,
-                                    start = 18.dp,
-                                    end = 18.dp
+                                    top = if (isErrorTriangle) 50.dp else 0.dp,
+                                    bottom = if (isErrorTriangle) 16.dp else 0.dp,
+                                    start = if (isErrorTriangle) 24.dp else 18.dp,
+                                    end = if (isErrorTriangle) 24.dp else 18.dp
                                 )
                         ) {
                             Icon(
@@ -1105,25 +1109,25 @@ private fun HomeServersTab(
                                 },
                                 contentDescription = heroButtonLabel,
                                 tint = Color.White,
-                                modifier = Modifier.size(if (isErrorTriangle) 42.dp else 54.dp)
+                                modifier = Modifier.size(if (isErrorTriangle) 50.dp else 54.dp)
                             )
-                            Spacer(modifier = Modifier.height(if (isErrorTriangle) 2.dp else 6.dp))
+                            Spacer(modifier = Modifier.height(if (isErrorTriangle) 4.dp else 6.dp))
                             Text(
                                 text = heroButtonLabel,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = if (isErrorTriangle) 13.sp else 15.sp,
+                                fontSize = 15.sp,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1
                             )
                             if (isErrorTriangle) {
-                                Spacer(modifier = Modifier.height(2.dp))
+                                Spacer(modifier = Modifier.height(3.dp))
                                 Text(
                                     text = shortErrorLabel,
-                                    color = Color.White.copy(alpha = 0.9f),
+                                    color = Color.White.copy(alpha = 0.92f),
                                     fontWeight = FontWeight.Medium,
-                                    fontSize = 10.sp,
-                                    lineHeight = 12.sp,
+                                    fontSize = 12.sp,
+                                    lineHeight = 14.sp,
                                     textAlign = TextAlign.Center,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis

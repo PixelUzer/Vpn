@@ -758,4 +758,16 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(mainScreenContent, /ExportChoiceTarget\.Group/);
   assert.match(mainScreenContent, /onExportSingleServer/);
   assert.match(mainScreenContent, /ExperimentalFreeServers\.DISCLAIMER_TEXT/);
+  assert.match(mainScreenContent, /val haloWidth = if \(isErrorTriangle\) 252\.dp else 210\.dp/);
+  assert.match(mainScreenContent, /val buttonWidth = if \(isErrorTriangle\) 230\.dp else 190\.dp/);
+
+  // 13. Android 17 FGS crash prevention (ForegroundServiceDidNotStartInTimeException), FAILED_CUTOFF preservation & Xray v26 TLS fix
+  const onStartHeader = vpnServiceContent.slice(
+    vpnServiceContent.indexOf('override fun onStartCommand('),
+    vpnServiceContent.indexOf('when (action)', vpnServiceContent.indexOf('override fun onStartCommand('))
+  );
+  assert.match(onStartHeader, /startForegroundCompat\(/);
+  assert.match(vpnServiceContent, /connectionState\.value != ConnectionState\.FAILED_CUTOFF/);
+  assert.doesNotMatch(xrayConfigContent, /put\("allowInsecure"/);
+  assert.match(xrayConfigContent, /verifyPeerCertByName/);
 });
