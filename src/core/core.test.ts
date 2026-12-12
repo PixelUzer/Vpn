@@ -684,7 +684,7 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(mainScreenContent, /Icons\.Rounded\.PriorityHigh/);
   assert.match(mainScreenContent, /listOf\(50, 80, 120, 200\)/);
   assert.match(mainScreenContent, /PixelUzer\/ekstremistov-net-vpn/);
-  assert.match(mainScreenContent, /showExportAllDialog/);
+  assert.match(mainScreenContent, /ExportChoiceTarget/);
   assert.match(mainScreenContent, /Скопировать в буфер обмена/);
   assert.match(mainScreenContent, /Сохранить \.txt файл в Загрузки/);
   assert.match(mainScreenContent, /Макс\. время ответа сервера \(пинг\)/);
@@ -727,4 +727,35 @@ test('zipBuilder & Android 16 repo: creates valid ZIP archive and verifies real 
   assert.match(viewModelContent, /resolveDocumentDisplayName/);
   assert.match(mainScreenContent, /ActivityResultContracts\.OpenDocument/);
   assert.match(mainScreenContent, /Импорт из \.txt файла/);
+
+  // 12. Single & group export choice (clipboard / .txt), red error triangle with short error summary & offline detection, and Experimental Free Servers
+  const freeServersPath = path.join(root, 'android-app/app/src/main/java/ru/ruflow/v2raytun/core/ExperimentalFreeServers.kt');
+  assert.ok(fs.existsSync(freeServersPath), `Missing ExperimentalFreeServers.kt: ${freeServersPath}`);
+  const freeServersContent = fs.readFileSync(freeServersPath, 'utf8');
+  assert.match(freeServersContent, /FREE_GROUP_ID = "experimental-free-servers"/);
+  assert.match(freeServersContent, /MAX_PING_MS = 4000/);
+  assert.match(pingerContent, /server\.groupId == ExperimentalFreeServers\.FREE_GROUP_ID/);
+  assert.match(pingerContent, /ExperimentalFreeServers\.MAX_PING_MS/);
+  assert.match(freeServersContent, /происхождение и надёжность/);
+  assert.match(freeServersContent, /гарантий безопасности/);
+  assert.match(freeServersContent, /690f5e94-88b1-40fa-9171-3bd248ef9c26/);
+  assert.match(freeServersContent, /2fad99a0-c3bf-4c27-834c-784991bd0ff2/);
+  assert.match(freeServersContent, /0xJ5rAQVkpnQxcwec26DWh/);
+  assert.match(freeServersContent, /4bc774b9-d313-4db1-badf-8c11fca077ac/);
+  assert.match(freeServersContent, /fe46a700-2331-4940-9b05-21c9d5ae87b1/);
+
+  assert.match(modelsContent, /val freeExperimentalServersEnabled: Boolean = false/);
+  assert.match(subParserContent, /freeExperimentalServersEnabled/);
+  assert.match(viewModelContent, /fun exportGroupConfigsToDownloadsTxt/);
+  assert.match(viewModelContent, /fun exportSingleConfigToClipboard/);
+  assert.match(viewModelContent, /fun exportSingleConfigToDownloadsTxt/);
+  assert.match(viewModelContent, /applyExperimentalFreeServers/);
+  assert.match(viewModelContent, /deviceInternetOffline/);
+  assert.match(vpnServiceContent, /setDeviceInternetOffline/);
+  assert.match(mainScreenContent, /resolveShortErrorSummary/);
+  assert.match(mainScreenContent, /isErrorTriangle/);
+  assert.match(mainScreenContent, /ExportChoiceTarget\.Single/);
+  assert.match(mainScreenContent, /ExportChoiceTarget\.Group/);
+  assert.match(mainScreenContent, /onExportSingleServer/);
+  assert.match(mainScreenContent, /ExperimentalFreeServers\.DISCLAIMER_TEXT/);
 });

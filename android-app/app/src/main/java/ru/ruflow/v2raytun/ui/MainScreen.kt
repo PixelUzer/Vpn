@@ -1,5 +1,9 @@
 package ru.ruflow.v2raytun.ui
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,6 +88,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -112,7 +117,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import ru.ruflow.v2raytun.core.ExperimentalFreeServers
 import ru.ruflow.v2raytun.core.RuBypassEngine
+import ru.ruflow.v2raytun.core.ServerPinger
 import ru.ruflow.v2raytun.model.AppUpdateState
 import ru.ruflow.v2raytun.model.ConfigGroup
 import ru.ruflow.v2raytun.model.ConnectionState
@@ -208,6 +215,25 @@ private object RoundedTriangleShape : Shape {
     }
 }
 
+private sealed interface ExportChoiceTarget {
+    data object All : ExportChoiceTarget
+    data class Group(val groupId: String, val groupName: String, val count: Int) : ExportChoiceTarget
+    data class Single(val server: VpnServer) : ExportChoiceTarget
+}
+
+private fun resolveShortErrorSummary(cutoffMessage: String?, isDeviceOffline: Boolean): String {
+    if (isDeviceOffline) return "Нет интернета"
+    val msg = cutoffMessage?.lowercase().orEmpty()
+    return when {
+        msg.contains("интернет") || msg.contains("сети") -> "Нет интернета"
+        msg.contains("нет сохранённых серверов") -> "Нет конфигов"
+        msg.contains("рабочие") || msg.contains("нет рабочих") -> "Нет рабочих конфигов"
+        msg.contains("establish") || msg.contains("разрешение") -> "Нет разрешения VPN"
+        msg.contains("ядро") || msg.contains("xray") || msg.contains("byedpi") || msg.contains("tg ws") -> "Ошибка ядра"
+        else -> "Ошибка VPN"
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainAppScreen(
@@ -218,7 +244,7 @@ fun MainAppScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var showAddCustomAppDialog by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
-    var showExportAllDialog by remember { mutableStateOf(false) }
+    var exportTarget by remember { mutableStateOf<ExportChoiceTarget?>(null) }
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -227,7 +253,39 @@ fun MainAppScreen(
     val connectionState by viewModel.connectionState.collectAsState()
     val activeServer by viewModel.activeServer.collectAsState()
     val cutoffMessage by viewModel.cutoffMessage.collectAsState()
+    val serviceDeviceOffline by viewModel.deviceInternetOffline.collectAsState()
     val pauseResumeAtMillis by viewModel.pauseResumeAtMillis.collectAsState()
+
+    // Live OS connectivity observer so turning off Wi-Fi/LTE immediately flips the VPN button
+    // into the red error triangle with "Нет интернета".
+    var systemNetworkOffline by remember { mutableStateOf(!ServerPinger.hasActiveInternet(context)) }
+    DisposableEffect(context) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                systemNetworkOffline = false
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                systemNetworkOffline = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+
+            override fun onLost(network: Network) {
+                systemNetworkOffline = !ServerPinger.hasActiveInternet(context)
+            }
+        }
+        val registered = runCatching {
+            cm?.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        onDispose {
+            if (registered) {
+                runCatching { cm?.unregisterNetworkCallback(callback) }
+            }
+        }
+    }
+    val isDeviceOffline = systemNetworkOffline || serviceDeviceOffline
+
     val servers by viewModel.servers.collectAsState()
     val configGroups by viewModel.configGroups.collectAsState()
     val refreshingGroupId by viewModel.refreshingGroupId.collectAsState()
@@ -382,6 +440,7 @@ fun MainAppScreen(
                     connectionState = connectionState,
                     activeServer = activeServer,
                     cutoffMessage = cutoffMessage,
+                    isDeviceOffline = isDeviceOffline,
                     pauseResumeAtMillis = pauseResumeAtMillis,
                     pauseDurationMinutes = watchdogSettings.pauseDurationMinutes,
                     servers = servers,
@@ -404,6 +463,9 @@ fun MainAppScreen(
                     onStopCompletely = { viewModel.stopVpnService() },
                     onPingAll = { viewModel.pingAllServers() },
                     onPingSingleServer = { viewModel.pingSingleServer(it) },
+                    onExportSingleServer = { server ->
+                        exportTarget = ExportChoiceTarget.Single(server)
+                    },
                     onSelectServer = { viewModel.selectServer(it) },
                     onDeleteServer = { viewModel.deleteServer(it) },
                     onRefreshSubscription = { groupId ->
@@ -421,16 +483,28 @@ fun MainAppScreen(
                         coroutineScope.launch { snackbarHostState.showSnackbar("Группа удалена") }
                     },
                     onExportGroup = { groupId ->
-                        val count = viewModel.exportGroupConfigsToClipboard(groupId)
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar(
-                                if (count > 0) "Скопировано конфигов в буфер: $count"
-                                else "В группе нет конфигов для экспорта"
-                            )
+                        val grp = configGroups.firstOrNull { it.id == groupId }
+                        val grpName = grp?.profileTitle?.takeIf { it.isNotBlank() } ?: grp?.name ?: "Группа"
+                        val count = servers
+                            .filter {
+                                it.protocol != VpnProtocol.BYEDPI &&
+                                    it.protocol != VpnProtocol.TG_WS_PROXY &&
+                                    it.groupId == groupId
+                            }
+                            .map { it.rawUri.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                            .size
+                        if (count > 0) {
+                            exportTarget = ExportChoiceTarget.Group(groupId, grpName, count)
+                        } else {
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar("В группе нет конфигов для экспорта")
+                            }
                         }
                     },
                     onExportAll = {
-                        showExportAllDialog = true
+                        exportTarget = ExportChoiceTarget.All
                     },
                     onRequestDeleteAll = { showDeleteAllDialog = true },
                     onOpenImport = { showAddDialog = true },
@@ -564,8 +638,8 @@ fun MainAppScreen(
         )
     }
 
-    if (showExportAllDialog) {
-        val exportableCount = remember(servers) {
+    exportTarget?.let { target ->
+        val exportableAllCount = remember(servers) {
             servers
                 .filterNot { it.protocol == VpnProtocol.BYEDPI || it.protocol == VpnProtocol.TG_WS_PROXY }
                 .map { it.rawUri.trim() }
@@ -574,25 +648,58 @@ fun MainAppScreen(
                 .size
         }
 
+        val dialogTitle = when (target) {
+            ExportChoiceTarget.All -> "Экспорт всех конфигов ($exportableAllCount шт.)"
+            is ExportChoiceTarget.Group -> "Экспорт «${target.groupName}» (${target.count} шт.)"
+            is ExportChoiceTarget.Single -> "Экспорт конфига"
+        }
+        val dialogSubtitle = when (target) {
+            ExportChoiceTarget.All -> "Выберите, как экспортировать все сохранённые конфиги:"
+            is ExportChoiceTarget.Group -> "Выберите способ экспорта конфигов этой группы / подписки:"
+            is ExportChoiceTarget.Single -> "«${target.server.name}» — скопировать в буфер или сохранить в .txt:"
+        }
+
         AlertDialog(
-            onDismissRequest = { showExportAllDialog = false },
-            title = { Text("Экспорт всех конфигов ($exportableCount шт.)", fontWeight = FontWeight.Bold) },
+            onDismissRequest = { exportTarget = null },
+            title = { Text(dialogTitle, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Выберите, как экспортировать все сохранённые конфиги:",
+                        text = dialogSubtitle,
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
                         onClick = {
-                            showExportAllDialog = false
-                            val count = viewModel.exportAllConfigsToClipboard()
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar(
-                                    if (count > 0) "Все конфиги ($count шт.) скопированы в буфер обмена"
-                                    else "Нет конфигов для экспорта"
-                                )
+                            exportTarget = null
+                            when (target) {
+                                ExportChoiceTarget.All -> {
+                                    val count = viewModel.exportAllConfigsToClipboard()
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            if (count > 0) "Все конфиги ($count шт.) скопированы в буфер обмена"
+                                            else "Нет конфигов для экспорта"
+                                        )
+                                    }
+                                }
+                                is ExportChoiceTarget.Group -> {
+                                    val count = viewModel.exportGroupConfigsToClipboard(target.groupId)
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            if (count > 0) "Скопировано конфигов «${target.groupName}»: $count шт."
+                                            else "В группе нет конфигов для экспорта"
+                                        )
+                                    }
+                                }
+                                is ExportChoiceTarget.Single -> {
+                                    val ok = viewModel.exportSingleConfigToClipboard(target.server)
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            if (ok) "Конфиг «${target.server.name}» скопирован в буфер обмена"
+                                            else "Не удалось скопировать конфиг"
+                                        )
+                                    }
+                                }
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -608,9 +715,23 @@ fun MainAppScreen(
                     }
                     FilledTonalButton(
                         onClick = {
-                            showExportAllDialog = false
-                            viewModel.exportAllConfigsToDownloadsTxt { _, msg ->
-                                coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                            exportTarget = null
+                            when (target) {
+                                ExportChoiceTarget.All -> {
+                                    viewModel.exportAllConfigsToDownloadsTxt { _, msg ->
+                                        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                }
+                                is ExportChoiceTarget.Group -> {
+                                    viewModel.exportGroupConfigsToDownloadsTxt(target.groupId) { _, msg ->
+                                        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                }
+                                is ExportChoiceTarget.Single -> {
+                                    viewModel.exportSingleConfigToDownloadsTxt(target.server) { _, msg ->
+                                        coroutineScope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                }
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -628,7 +749,7 @@ fun MainAppScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { showExportAllDialog = false }) {
+                TextButton(onClick = { exportTarget = null }) {
                     Text("Отмена")
                 }
             }
@@ -657,6 +778,7 @@ private fun HomeServersTab(
     connectionState: ConnectionState,
     activeServer: VpnServer?,
     cutoffMessage: String?,
+    isDeviceOffline: Boolean,
     pauseResumeAtMillis: Long?,
     pauseDurationMinutes: Int,
     servers: List<VpnServer>,
@@ -670,6 +792,7 @@ private fun HomeServersTab(
     onStopCompletely: () -> Unit,
     onPingAll: () -> Unit,
     onPingSingleServer: (VpnServer) -> Unit,
+    onExportSingleServer: (VpnServer) -> Unit,
     onSelectServer: (VpnServer) -> Unit,
     onDeleteServer: (String) -> Unit,
     onRefreshSubscription: (String) -> Unit,
@@ -730,7 +853,11 @@ private fun HomeServersTab(
     val isSwitching = connectionState == ConnectionState.SWITCHING
     val isPaused = connectionState == ConnectionState.PAUSED
     val isCutoff = connectionState == ConnectionState.FAILED_CUTOFF
-    val isSpinning = isConnecting || isSwitching
+    val isErrorTriangle = isCutoff || isDeviceOffline
+    val shortErrorLabel = remember(cutoffMessage, isDeviceOffline) {
+        resolveShortErrorSummary(cutoffMessage, isDeviceOffline)
+    }
+    val isSpinning = !isErrorTriangle && (isConnecting || isSwitching)
 
     val resumeTimeText = remember(pauseResumeAtMillis) {
         pauseResumeAtMillis?.let {
@@ -738,12 +865,12 @@ private fun HomeServersTab(
         }
     }
 
-    val targetHeroColor = when (connectionState) {
-        ConnectionState.CONNECTING, ConnectionState.CONNECTED -> EmeraldConnected
-        ConnectionState.SWITCHING -> OrangeSwitching
-        ConnectionState.PAUSED -> AmberWarning
-        ConnectionState.FAILED_CUTOFF -> CrimsonCutoff
-        ConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
+    val targetHeroColor = when {
+        isErrorTriangle -> CrimsonCutoff
+        connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.CONNECTED -> EmeraldConnected
+        connectionState == ConnectionState.SWITCHING -> OrangeSwitching
+        connectionState == ConnectionState.PAUSED -> AmberWarning
+        else -> MaterialTheme.colorScheme.primary
     }
 
     val heroColor by animateColorAsState(
@@ -770,29 +897,30 @@ private fun HomeServersTab(
         }
     }
 
-    val heroButtonLabel = when (connectionState) {
-        ConnectionState.CONNECTED -> "Отключить VPN"
-        ConnectionState.CONNECTING -> "Подключение..."
-        ConnectionState.SWITCHING -> "Поиск сервера..."
-        ConnectionState.PAUSED -> "Включить сейчас"
-        ConnectionState.FAILED_CUTOFF -> "Включить VPN"
-        ConnectionState.DISCONNECTED -> "Включить VPN"
+    val heroButtonLabel = when {
+        isErrorTriangle -> if (isConnected || isConnecting || isSwitching) "Отключить VPN" else "Включить VPN"
+        connectionState == ConnectionState.CONNECTED -> "Отключить VPN"
+        connectionState == ConnectionState.CONNECTING -> "Подключение..."
+        connectionState == ConnectionState.SWITCHING -> "Поиск сервера..."
+        connectionState == ConnectionState.PAUSED -> "Включить сейчас"
+        else -> "Включить VPN"
     }
 
     val readoutLabel = when {
+        isDeviceOffline -> "Нет интернета на устройстве"
+        isCutoff -> "VPN отключён · $shortErrorLabel"
         isConnected -> "Подключён к серверу"
         isConnecting -> "Подключение к серверу..."
         isSwitching -> "Потеря сети · поиск другого сервера..."
         isPaused -> "Пауза $pauseDurationMinutes мин · автозапуск в ${resumeTimeText ?: "скоро"}"
-        isCutoff -> "VPN отключён с ошибкой"
         activeServer != null -> "Выбранный профиль (VPN отключён)"
         else -> "Профиль не выбран"
     }
 
     val readoutColor = when {
+        isErrorTriangle -> CrimsonCutoff
         isConnected || isConnecting -> EmeraldConnected
         isSwitching -> OrangeSwitching
-        isCutoff -> CrimsonCutoff
         isPaused -> AmberWarning
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -892,7 +1020,7 @@ private fun HomeServersTab(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Рабочие конфиги не найдены",
+                                text = shortErrorLabel,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -926,19 +1054,19 @@ private fun HomeServersTab(
                         .padding(vertical = 26.dp, horizontal = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    val activeShape: Shape = if (isCutoff) RoundedTriangleShape else EightLeafCloverShape
-                    val activeRotation = if (isCutoff) 0f else cloverRotation.value
+                    val activeShape: Shape = if (isErrorTriangle) RoundedTriangleShape else EightLeafCloverShape
+                    val activeRotation = if (isErrorTriangle) 0f else cloverRotation.value
 
                     Box(
-                        modifier = Modifier.size(204.dp),
+                        modifier = Modifier.size(210.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         // Outer soft halo in matching Material 3 Expressive shape
                         Box(
                             modifier = Modifier
-                                .size(204.dp)
+                                .size(210.dp)
                                 .graphicsLayer {
-                                    rotationZ = if (isCutoff) 0f else -activeRotation * 0.45f
+                                    rotationZ = if (isErrorTriangle) 0f else -activeRotation * 0.45f
                                 }
                                 .clip(activeShape)
                                 .background(heroColor.copy(alpha = 0.18f))
@@ -947,7 +1075,7 @@ private fun HomeServersTab(
                         // Rotating (or frozen) main expressive button surface
                         Box(
                             modifier = Modifier
-                                .size(182.dp)
+                                .size(190.dp)
                                 .graphicsLayer {
                                     rotationZ = activeRotation
                                 }
@@ -956,37 +1084,51 @@ private fun HomeServersTab(
                                 .clickable(onClick = onToggleVpn)
                         )
 
-                        // Upright foreground icon + label (stays completely horizontal while clover spins behind it)
+                        // Upright foreground icon + label + concise error reason inside the red triangle
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                             modifier = Modifier
-                                .size(182.dp)
+                                .size(190.dp)
                                 .padding(
-                                    top = if (isCutoff) 38.dp else 0.dp,
-                                    start = 16.dp,
-                                    end = 16.dp
+                                    top = if (isErrorTriangle) 42.dp else 0.dp,
+                                    bottom = if (isErrorTriangle) 14.dp else 0.dp,
+                                    start = 18.dp,
+                                    end = 18.dp
                                 )
                         ) {
                             Icon(
-                                imageVector = if (isCutoff) {
+                                imageVector = if (isErrorTriangle) {
                                     Icons.Rounded.PriorityHigh
                                 } else {
                                     Icons.Rounded.PowerSettingsNew
                                 },
                                 contentDescription = heroButtonLabel,
                                 tint = Color.White,
-                                modifier = Modifier.size(if (isCutoff) 50.dp else 54.dp)
+                                modifier = Modifier.size(if (isErrorTriangle) 42.dp else 54.dp)
                             )
-                            Spacer(modifier = Modifier.height(if (isCutoff) 4.dp else 6.dp))
+                            Spacer(modifier = Modifier.height(if (isErrorTriangle) 2.dp else 6.dp))
                             Text(
                                 text = heroButtonLabel,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = if (isCutoff) 14.sp else 15.sp,
+                                fontSize = if (isErrorTriangle) 13.sp else 15.sp,
                                 textAlign = TextAlign.Center,
                                 maxLines = 1
                             )
+                            if (isErrorTriangle) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = shortErrorLabel,
+                                    color = Color.White.copy(alpha = 0.9f),
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -1163,6 +1305,7 @@ private fun HomeServersTab(
                     isTesting = pingingServerId == server.id,
                     onClick = { onSelectServer(server) },
                     onPingSingle = { onPingSingleServer(server) },
+                    onExportSingle = { onExportSingleServer(server) },
                     onDelete = { onDeleteServer(server.id) }
                 )
             }
@@ -1248,6 +1391,7 @@ private fun HomeServersTab(
                             isTesting = pingingServerId == server.id,
                             onClick = { onSelectServer(server) },
                             onPingSingle = { onPingSingleServer(server) },
+                            onExportSingle = { onExportSingleServer(server) },
                             onDelete = { onDeleteServer(server.id) }
                         )
                     }
@@ -1466,69 +1610,108 @@ private fun ManualConfigGroupHeaderCard(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (group.id == ExperimentalFreeServers.FREE_GROUP_ID) {
+                AmberWarning.copy(alpha = 0.55f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onToggleCollapse)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(9.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                modifier = Modifier.size(32.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(contentAlignment = Alignment.Center) {
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (group.id == ExperimentalFreeServers.FREE_GROUP_ID) {
+                        AmberWarning.copy(alpha = 0.2f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (group.id == ExperimentalFreeServers.FREE_GROUP_ID) {
+                                Icons.Rounded.WarningAmber
+                            } else {
+                                Icons.Rounded.Folder
+                            },
+                            contentDescription = "Группа конфигов",
+                            tint = if (group.id == ExperimentalFreeServers.FREE_GROUP_ID) {
+                                AmberWarning
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = group.name,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Конфиги · $serverCount шт.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onExport, modifier = Modifier.size(34.dp)) {
                     Icon(
-                        imageVector = Icons.Rounded.Folder,
-                        contentDescription = "Группа конфигов",
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = "Экспортировать группу",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Удалить группу",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
                 }
-            }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = group.name,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "Конфиги · $serverCount шт.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            IconButton(onClick = onExport, modifier = Modifier.size(34.dp)) {
                 Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = "Экспортировать группу",
+                    imageVector = if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
+                    contentDescription = if (isCollapsed) "Развернуть" else "Свернуть",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
-            IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Удалить группу",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
+            if (!group.announceText.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AmberWarning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = group.announceText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
-            Icon(
-                imageVector = if (isCollapsed) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
-                contentDescription = if (isCollapsed) "Развернуть" else "Свернуть",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
         }
     }
 }
@@ -1574,6 +1757,7 @@ private fun V2RayNgServerCard(
     isTesting: Boolean,
     onClick: () -> Unit,
     onPingSingle: () -> Unit,
+    onExportSingle: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isByeDpi = server.protocol == VpnProtocol.BYEDPI
@@ -1687,21 +1871,30 @@ private fun V2RayNgServerCard(
                 }
 
                 if (!isEmergency) {
-                    IconButton(onClick = onPingSingle, enabled = !isTesting, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = onPingSingle, enabled = !isTesting, modifier = Modifier.size(32.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.Speed,
                             contentDescription = "Проверить сервер через Xray",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
 
-                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = onExportSingle, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Скопировать или сохранить конфиг",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
                             contentDescription = "Удалить профиль",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
@@ -2609,6 +2802,39 @@ private fun WatchdogSettingsTab(
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        SettingSwitchRow(
+                            title = "Бесплатные серверы (${ExperimentalFreeServers.RAW_URIS.size} шт.)",
+                            checked = settings.freeExperimentalServersEnabled,
+                            onCheckedChange = { enabled ->
+                                onUpdateSettings(settings.copy(freeExperimentalServersEnabled = enabled))
+                            }
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = AmberWarning.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = AmberWarning,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = ExperimentalFreeServers.DISCLAIMER_TEXT,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
 
                         if (settings.byeDpiEmergencyEnabled && settings.tgWsProxyEnabled) {

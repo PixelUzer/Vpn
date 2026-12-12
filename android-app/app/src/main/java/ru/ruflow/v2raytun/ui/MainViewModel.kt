@@ -26,6 +26,7 @@ import kotlinx.coroutines.withContext
 import ru.ruflow.v2raytun.BuildConfig
 import ru.ruflow.v2raytun.core.AppUpdateManager
 import ru.ruflow.v2raytun.core.DiagnosticLogger
+import ru.ruflow.v2raytun.core.ExperimentalFreeServers
 import ru.ruflow.v2raytun.core.RuBypassEngine
 import ru.ruflow.v2raytun.core.ServerPinger
 import ru.ruflow.v2raytun.core.SubscriptionParser
@@ -65,6 +66,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val connectionState: StateFlow<ConnectionState> = VpnRuntimeState.connectionState
     val activeServer: StateFlow<VpnServer?> = VpnRuntimeState.activeServer
     val cutoffMessage: StateFlow<String?> = VpnRuntimeState.cutoffMessage
+    val deviceInternetOffline: StateFlow<Boolean> = VpnRuntimeState.deviceInternetOffline
     val pauseResumeAtMillis: StateFlow<Long?> = VpnRuntimeState.pauseResumeAtMillis
     val watchdogLogs: StateFlow<List<WatchdogLogEntry>> = VpnRuntimeState.logs
     val diagnosticRecords: StateFlow<List<DiagnosticLogRecord>> = DiagnosticLogger.records
@@ -136,12 +138,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
         val savedGroups = SubscriptionParser.loadGroups(application)
         val ensuredGroups = SubscriptionParser.ensureGroupsForServers(savedGroups, savedRegular)
-        if (ensuredGroups.size != savedGroups.size) {
-            SubscriptionParser.saveGroups(application, ensuredGroups)
+        val (syncedGroups, syncedRegular) = applyExperimentalFreeServers(
+            groups = ensuredGroups,
+            regularServers = savedRegular,
+            settings = _watchdogSettings.value
+        )
+        if (syncedGroups != savedGroups) {
+            SubscriptionParser.saveGroups(application, syncedGroups)
         }
-        _configGroups.value = ensuredGroups
+        _configGroups.value = syncedGroups
 
-        val loadedServers = applyByeDpiPinning(savedRegular, _watchdogSettings.value)
+        val loadedServers = applyByeDpiPinning(syncedRegular, _watchdogSettings.value)
+        if (syncedRegular != savedRegular) {
+            SubscriptionParser.saveServers(application, loadedServers)
+        }
         _servers.value = loadedServers
         VpnRuntimeState.serverPool = loadedServers
         if (VpnRuntimeState.activeServer.value == null && loadedServers.isNotEmpty()) {
@@ -154,6 +164,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rescanRussianApps()
         syncRuntimeConfig()
         maybeAutoCheckForUpdates()
+    }
+
+    private fun applyExperimentalFreeServers(
+        groups: List<ConfigGroup>,
+        regularServers: List<VpnServer>,
+        settings: WatchdogSettings = _watchdogSettings.value
+    ): Pair<List<ConfigGroup>, List<VpnServer>> {
+        val enabled = settings.experimentalFeaturesEnabled && settings.freeExperimentalServersEnabled
+        val cleanedGroups = groups.filterNot { it.id == ExperimentalFreeServers.FREE_GROUP_ID }
+        val cleanedServers = regularServers.filterNot { it.groupId == ExperimentalFreeServers.FREE_GROUP_ID }
+        if (!enabled) {
+            return cleanedGroups to cleanedServers
+        }
+        val freeGroup = ExperimentalFreeServers.buildGroup()
+        val freeServers = ExperimentalFreeServers.buildServers(regularServers)
+        return (cleanedGroups + freeGroup) to (cleanedServers + freeServers)
     }
 
     private fun applyByeDpiPinning(
@@ -270,16 +296,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(0)
     }
 
-    /**
-     * Saves all regular VPN configs into a `.txt` file directly inside the device's public `Downloads`
-     * folder using Android `MediaStore.Downloads` (no legacy storage permission required on Android 10–16).
-     */
-    fun exportAllConfigsToDownloadsTxt(onResult: (Boolean, String) -> Unit) {
-        val uris = _servers.value
-            .filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
-            .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
-            .filter { it.isNotEmpty() }
-            .distinct()
+    private fun sanitizeFileSlug(raw: String, fallback: String): String {
+        val cleaned = raw.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9а-яё_-]+"), "_")
+            .trim('_')
+            .take(36)
+        return cleaned.ifBlank { fallback }
+    }
+
+    private fun saveUrisToDownloadsTxt(
+        fileNamePrefix: String,
+        uris: List<String>,
+        successSummary: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
         if (uris.isEmpty()) {
             onResult(false, "Нет конфигов для сохранения в файл")
             return
@@ -288,7 +318,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val fileName = "ekstremistov_configs_${uris.size}_$timestamp.txt"
+            val fileName = "${fileNamePrefix}_$timestamp.txt"
             val payloadBytes = (uris.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8)
 
             val savedResult = runCatching {
@@ -322,7 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             launch(Dispatchers.Main) {
                 savedResult.onSuccess { savedName ->
-                    val msg = "Сохранено ${uris.size} конфигов в Загрузки/$savedName"
+                    val msg = "$successSummary в Загрузки/$savedName"
                     DiagnosticLogger.info(LogCategory.IMPORT, msg)
                     onResult(true, msg)
                 }.onFailure { err ->
@@ -332,6 +362,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * Saves all regular VPN configs into a `.txt` file directly inside the device's public `Downloads`
+     * folder using Android `MediaStore.Downloads` (no legacy storage permission required on Android 10–17).
+     */
+    fun exportAllConfigsToDownloadsTxt(onResult: (Boolean, String) -> Unit) {
+        val uris = _servers.value
+            .filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+            .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        saveUrisToDownloadsTxt(
+            fileNamePrefix = "ekstremistov_configs_${uris.size}",
+            uris = uris,
+            successSummary = "Сохранено ${uris.size} конфигов",
+            onResult = onResult
+        )
     }
 
     fun exportGroupConfigsToClipboard(groupId: String): Int {
@@ -352,6 +400,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(0)
     }
 
+    fun exportGroupConfigsToDownloadsTxt(groupId: String, onResult: (Boolean, String) -> Unit) {
+        val group = _configGroups.value.firstOrNull { it.id == groupId }
+        val uris = _servers.value
+            .filter { !VpnRuntimeState.isEmergencyProtocol(it.protocol) && it.groupId == groupId }
+            .map { SubscriptionParser.normalizeRawUri(it.rawUri) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val groupLabel = group?.profileTitle?.takeIf { it.isNotBlank() } ?: group?.name ?: "group"
+        val slug = sanitizeFileSlug(groupLabel, "group")
+        saveUrisToDownloadsTxt(
+            fileNamePrefix = "ekstremistov_${slug}_${uris.size}",
+            uris = uris,
+            successSummary = "Сохранено ${uris.size} конфигов группы",
+            onResult = onResult
+        )
+    }
+
+    fun exportSingleConfigToClipboard(server: VpnServer): Boolean {
+        if (VpnRuntimeState.isEmergencyProtocol(server.protocol)) return false
+        val uri = SubscriptionParser.normalizeRawUri(server.rawUri)
+        if (uri.isEmpty()) return false
+        val ctx = getApplication<Application>()
+        return runCatching {
+            val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Экстремистов.net · ${server.name}", uri))
+            DiagnosticLogger.info(LogCategory.IMPORT, "Скопирован конфиг «${server.name}» в буфер обмена")
+            true
+        }.onFailure { err ->
+            DiagnosticLogger.error(LogCategory.IMPORT, "Ошибка копирования конфига «${server.name}»", err)
+        }.getOrDefault(false)
+    }
+
+    fun exportSingleConfigToDownloadsTxt(server: VpnServer, onResult: (Boolean, String) -> Unit) {
+        if (VpnRuntimeState.isEmergencyProtocol(server.protocol)) {
+            onResult(false, "Экстренный модуль не имеет URI для экспорта")
+            return
+        }
+        val uri = SubscriptionParser.normalizeRawUri(server.rawUri)
+        if (uri.isEmpty()) {
+            onResult(false, "У этого конфига отсутствует строка для экспорта")
+            return
+        }
+        val slug = sanitizeFileSlug(server.name, "config")
+        saveUrisToDownloadsTxt(
+            fileNamePrefix = "ekstremistov_$slug",
+            uris = listOf(uri),
+            successSummary = "Конфиг «${server.name}» сохранён",
+            onResult = onResult
+        )
+    }
+
     fun deleteAllConfigs() {
         val active = VpnRuntimeState.activeServer.value
         val activeIsRegular = active != null && !VpnRuntimeState.isEmergencyProtocol(active.protocol)
@@ -360,6 +459,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 connectionState.value == ConnectionState.SWITCHING)
         ) {
             stopVpnService()
+        }
+        if (_watchdogSettings.value.freeExperimentalServersEnabled) {
+            val updatedSettings = _watchdogSettings.value.copy(freeExperimentalServersEnabled = false)
+            _watchdogSettings.value = updatedSettings
+            SubscriptionParser.saveWatchdogSettings(getApplication(), updatedSettings)
         }
         val onlyEmergency = applyByeDpiPinning(emptyList(), _watchdogSettings.value)
         _servers.value = onlyEmergency
@@ -387,6 +491,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 connectionState.value == ConnectionState.SWITCHING)
         ) {
             stopVpnService()
+        }
+        if (groupId == ExperimentalFreeServers.FREE_GROUP_ID && _watchdogSettings.value.freeExperimentalServersEnabled) {
+            val updatedSettings = _watchdogSettings.value.copy(freeExperimentalServersEnabled = false)
+            _watchdogSettings.value = updatedSettings
+            SubscriptionParser.saveWatchdogSettings(getApplication(), updatedSettings)
         }
 
         val updatedGroups = _configGroups.value.filterNot { it.id == groupId }
@@ -637,17 +746,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isByeDpiActive = sanitized.experimentalFeaturesEnabled && sanitized.byeDpiEmergencyEnabled
         val wasTgWsActive = prev.experimentalFeaturesEnabled && prev.tgWsProxyEnabled
         val isTgWsActive = sanitized.experimentalFeaturesEnabled && sanitized.tgWsProxyEnabled
+        val wasFreeServersActive = prev.experimentalFeaturesEnabled && prev.freeExperimentalServersEnabled
+        val isFreeServersActive = sanitized.experimentalFeaturesEnabled && sanitized.freeExperimentalServersEnabled
 
         _watchdogSettings.value = sanitized
         SubscriptionParser.saveWatchdogSettings(getApplication(), sanitized)
 
-        val pinnedServers = applyByeDpiPinning(_servers.value, sanitized)
+        val currentRegular = _servers.value.filterNot { VpnRuntimeState.isEmergencyProtocol(it.protocol) }
+        val (syncedGroups, syncedRegular) = applyExperimentalFreeServers(
+            groups = _configGroups.value,
+            regularServers = currentRegular,
+            settings = sanitized
+        )
+        val pinnedServers = applyByeDpiPinning(syncedRegular, sanitized)
+        _configGroups.value = syncedGroups
         _servers.value = pinnedServers
         VpnRuntimeState.serverPool = pinnedServers
+        if (wasFreeServersActive != isFreeServersActive) {
+            SubscriptionParser.saveGroups(getApplication(), syncedGroups)
+            SubscriptionParser.saveServers(getApplication(), pinnedServers)
+            DiagnosticLogger.info(
+                LogCategory.IMPORT,
+                if (isFreeServersActive) {
+                    "Включены экспериментальные бесплатные серверы (${ExperimentalFreeServers.RAW_URIS.size} шт., без гарантий безопасности/скорости)"
+                } else {
+                    "Экспериментальные бесплатные серверы отключены и удалены из списка"
+                }
+            )
+        }
 
         val currentActive = VpnRuntimeState.activeServer.value
         val activeDisabled = (currentActive?.protocol == VpnProtocol.BYEDPI && !isByeDpiActive) ||
-            (currentActive?.protocol == VpnProtocol.TG_WS_PROXY && !isTgWsActive)
+            (currentActive?.protocol == VpnProtocol.TG_WS_PROXY && !isTgWsActive) ||
+            (currentActive?.groupId == ExperimentalFreeServers.FREE_GROUP_ID && !isFreeServersActive)
 
         if (activeDisabled) {
             val state = connectionState.value

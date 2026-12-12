@@ -299,8 +299,18 @@ object ServerPinger {
         physicalNetOverride: Network? = null,
         dnsCache: ConcurrentHashMap<String, Any>? = null
     ): Pair<VpnServer, String?> = withContext(Dispatchers.IO) {
-        val upperBound = if (allowExtendedSingleServerLimit) SINGLE_SERVER_FIXED_MAX_MS else MAX_PING_MAX_MS
-        val effectiveLimitMs = maxResponseMs.coerceIn(MIN_PING_MAX_MS, upperBound)
+        val isExperimentalFree = server.groupId == ExperimentalFreeServers.FREE_GROUP_ID
+        val useExtendedLimit = allowExtendedSingleServerLimit || isExperimentalFree
+        val upperBound = if (useExtendedLimit) {
+            maxOf(SINGLE_SERVER_FIXED_MAX_MS, ExperimentalFreeServers.MAX_PING_MS)
+        } else {
+            MAX_PING_MAX_MS
+        }
+        val effectiveLimitMs = if (isExperimentalFree) {
+            ExperimentalFreeServers.MAX_PING_MS
+        } else {
+            maxResponseMs.coerceIn(MIN_PING_MAX_MS, upperBound)
+        }
 
         if (!skipConnectivityProbe && !hasRealInternetConnectivity(context)) {
             return@withContext server.copy(
@@ -355,7 +365,7 @@ object ServerPinger {
 
         // Give Xray core ~450ms of local initialization budget on top of the network deadline,
         // while still cutting off hung proxy handshakes fast so the queue keeps moving.
-        val hardTimeoutMs = if (allowExtendedSingleServerLimit) {
+        val hardTimeoutMs = if (useExtendedLimit) {
             (effectiveLimitMs + 1200L).coerceIn(2000L, 5500L)
         } else {
             (effectiveLimitMs + 450L).coerceIn(550L, 2200L)
@@ -365,8 +375,8 @@ object ServerPinger {
             XrayCoreBridge.measureOutboundDelay(context, testConfig, testUrl)
         }
 
-        // For single-server manual test, if Cloudflare 204 is blocked on the exit node, try Google 204 fallback
-        if (allowExtendedSingleServerLimit &&
+        // For single-server manual test or experimental free servers, if Cloudflare 204 is blocked on the exit node, try Google 204 fallback
+        if (useExtendedLimit &&
             probePair != null &&
             (probePair.first == null || probePair.first!! <= 0) &&
             testUrl == FAST_IN_TUNNEL_TEST_URL

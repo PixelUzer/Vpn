@@ -66,6 +66,9 @@ object VpnRuntimeState {
     private val _cutoffMessage = MutableStateFlow<String?>(null)
     val cutoffMessage: StateFlow<String?> = _cutoffMessage.asStateFlow()
 
+    private val _deviceInternetOffline = MutableStateFlow(false)
+    val deviceInternetOffline: StateFlow<Boolean> = _deviceInternetOffline.asStateFlow()
+
     private val _pauseResumeAtMillis = MutableStateFlow<Long?>(null)
     val pauseResumeAtMillis: StateFlow<Long?> = _pauseResumeAtMillis.asStateFlow()
 
@@ -270,6 +273,12 @@ object VpnRuntimeState {
 
     fun setCutoffMessage(message: String?) {
         _cutoffMessage.value = message
+    }
+
+    fun setDeviceInternetOffline(offline: Boolean) {
+        if (_deviceInternetOffline.value != offline) {
+            _deviceInternetOffline.value = offline
+        }
     }
 
     fun setPauseResumeAtMillis(resumeAtMillis: Long?, context: Context? = null) {
@@ -538,6 +547,7 @@ class RuFlowVpnService : VpnService() {
 
                 if (isSystemAutoStart && !ServerPinger.hasActiveInternet(this)) {
                     // Android Always-On VPN booted before cellular/Wi-Fi initialized — wait gracefully instead of failing!
+                    VpnRuntimeState.setDeviceInternetOffline(true)
                     VpnRuntimeState.setConnectionState(ConnectionState.CONNECTING)
                     VpnRuntimeState.setActiveServer(target)
                     QuickSettingsTileUpdater.requestUpdateAll(this)
@@ -557,11 +567,27 @@ class RuFlowVpnService : VpnService() {
                             delay(1000L)
                             waited++
                         }
+                        if (!ServerPinger.hasActiveInternet(this@RuFlowVpnService)) {
+                            stopVpnInternal(
+                                "На устройстве нет подключения к интернету.",
+                                isOutageCutoff = true
+                            )
+                            return@launch
+                        }
+                        VpnRuntimeState.setDeviceInternetOffline(false)
                         VpnRuntimeState.hydrateFromStorage(this@RuFlowVpnService)
                         val readyTarget = resolveStartupTargetServer() ?: target
                         startTunnelForServer(readyTarget)
                     }
+                } else if (!isSystemAutoStart && !ServerPinger.hasActiveInternet(this)) {
+                    VpnRuntimeState.setDeviceInternetOffline(true)
+                    stopVpnInternal(
+                        "На устройстве нет подключения к интернету.",
+                        isOutageCutoff = true
+                    )
+                    return START_NOT_STICKY
                 } else {
+                    VpnRuntimeState.setDeviceInternetOffline(false)
                     startTunnelForServer(target)
                 }
                 return START_STICKY
@@ -929,6 +955,7 @@ class RuFlowVpnService : VpnService() {
                 // Deep battery optimization #2: Passive offline wait via ConnectivityManager.NetworkCallback
                 // instead of waking CPU every 15s when the phone has no Wi-Fi/cellular signal.
                 if (!ServerPinger.hasActiveInternet(this@RuFlowVpnService)) {
+                    VpnRuntimeState.setDeviceInternetOffline(true)
                     if (!loggedOfflineWait) {
                         DiagnosticLogger.info(
                             LogCategory.WATCHDOG,
@@ -939,6 +966,7 @@ class RuFlowVpnService : VpnService() {
                     sleepOrWakeWatchdog(if (screenOn) 60_000L else 300_000L)
                     continue
                 }
+                VpnRuntimeState.setDeviceInternetOffline(false)
                 loggedOfflineWait = false
 
                 val ok: Boolean
@@ -967,6 +995,7 @@ class RuFlowVpnService : VpnService() {
                 }
 
                 if (ok) {
+                    VpnRuntimeState.setDeviceInternetOffline(false)
                     consecutiveFailures = 0
                     val latencyChangedSignificantly = nextLatency != null &&
                         (active.latencyMs == null || abs(nextLatency - active.latencyMs) >= 20)
@@ -986,6 +1015,7 @@ class RuFlowVpnService : VpnService() {
                 } else {
                     // Before blaming the VPN server or scanning 600 servers, verify device internet is actually alive!
                     if (!ServerPinger.hasRealInternetConnectivity(this@RuFlowVpnService, forceFresh = true)) {
+                        VpnRuntimeState.setDeviceInternetOffline(true)
                         consecutiveFailures = 0
                         if (!loggedOfflineWait) {
                             DiagnosticLogger.warn(
@@ -1001,6 +1031,7 @@ class RuFlowVpnService : VpnService() {
                         sleepOrWakeWatchdog(if (screenOn) 45_000L else 300_000L)
                         continue
                     }
+                    VpnRuntimeState.setDeviceInternetOffline(false)
 
                     consecutiveFailures++
                     if (active.protocol == VpnProtocol.BYEDPI) {

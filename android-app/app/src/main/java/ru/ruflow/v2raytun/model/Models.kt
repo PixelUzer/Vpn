@@ -177,6 +177,7 @@ data class WatchdogSettings(
     val byeDpiCmdArgs: String = "-s1 -q1 -Y -Ar -s5 -o1+s -At -f-1 -r1+s -As -s1 -o1+s -An",
     val tgWsProxyEnabled: Boolean = false,
     val tgWsCustomCfDomain: String = "",
+    val freeExperimentalServersEnabled: Boolean = false,
     val emergencyFallbackPriority: EmergencyFallbackPriority = EmergencyFallbackPriority.BYEDPI_FIRST
 )
 

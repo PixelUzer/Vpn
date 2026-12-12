@@ -655,6 +655,7 @@ object SubscriptionParser {
                 put("byeDpiCmdArgs", settings.byeDpiCmdArgs)
                 put("tgWsProxyEnabled", settings.tgWsProxyEnabled)
                 put("tgWsCustomCfDomain", settings.tgWsCustomCfDomain)
+                put("freeExperimentalServersEnabled", settings.freeExperimentalServersEnabled)
                 put("emergencyFallbackPriority", settings.emergencyFallbackPriority.name)
             }
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -703,6 +704,7 @@ object SubscriptionParser {
                 byeDpiCmdArgs = effectiveByeDpiArgs,
                 tgWsProxyEnabled = obj.optBoolean("tgWsProxyEnabled", false),
                 tgWsCustomCfDomain = obj.optString("tgWsCustomCfDomain", "").trim(),
+                freeExperimentalServersEnabled = obj.optBoolean("freeExperimentalServersEnabled", false),
                 emergencyFallbackPriority = priority
             )
         }.getOrDefault(WatchdogSettings())
